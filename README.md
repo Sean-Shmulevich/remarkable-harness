@@ -122,11 +122,12 @@ Open **Diary** in AppLoad. It is a bare page with nothing else on screen. Write 
 
 ## Inbox details
 
-- **What arrives:** one PDF per message in the cloud folder `/Inbox`, named "Sender — Subject". The page is the Paper Pro's screen size, so it opens at 100%. Literata (7pt optical size) for the text and IBM Plex Mono for the small print; both cover Cyrillic and Kazakh.
+- **What arrives:** one PDF per message in the cloud folder `/Inbox`, named "Sender — Subject". The page is the Paper Pro's screen size, so it opens at 100%. Each page starts with a header in Literata and IBM Plex Mono (date, subject, sender).
+- **How it looks:** HTML mail is printed the way the sender laid it out, by headless Chromium (Playwright), with its pictures: remote images are fetched, inline (`cid:`) images are embedded. Its scripts don't run. A layout wider than the page is scaled down to fit. Plain-text mail is set in Literata, with each `<link>` after a label dropped and bare links shortened to their domain. Fetching remote images tells senders that use tracking pixels that the mail was opened.
 - **Which mail:** the Gmail search in `RMINBOX_QUERY`, by default `category:primary newer_than:2d`. It is read with `BODY.PEEK`, so nothing is marked read in Gmail.
 - **No duplicates:** each message's Gmail id goes into `/data/sent` on the volume once it is uploaded, and `rmapi put` refuses a name that's already in the folder. Two messages with the same sender and subject get the time added to the second name.
-- **Plain text and HTML:** the plain part is used when it has real text, otherwise the HTML is flattened to paragraphs, headings, lists and quotes. Hidden preview text and bare URLs are dropped. Attachments are listed at the end, not included.
-- **Try it without uploading:** `inbox/inbox.py --eml message.eml --out /tmp` renders a saved message, and `inbox/inbox.py --out /tmp` fetches and renders without uploading (needs `typst` and the two Gmail variables).
+- **Attachments** are listed by name at the end, not included.
+- **Try it without uploading:** `inbox/inbox.py --eml message.eml --out /tmp` renders a saved message, and `inbox/inbox.py --out /tmp` fetches and renders without uploading (needs `pip install playwright && playwright install chromium`, and the two Gmail variables).
 - **Sign-in:** the first run trades `RMAPI_CODE` for a reMarkable device token and keeps it in `/data/rmapi.conf`. If the volume is lost, set a new code.
 - **Logs:** the service's deploy logs on Railway; each run prints a line per message sent.
 

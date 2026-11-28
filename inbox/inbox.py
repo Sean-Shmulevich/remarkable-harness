@@ -19,10 +19,11 @@ Each message is sent once: its Gmail id goes into $RMINBOX_DATA/sent after the
 upload, and rmapi refuses to replace a document that already exists.
 """
 import argparse
+import base64
 import email
 import email.policy
+import html as htmllib
 import imaplib
-import json
 import os
 import re
 import subprocess
@@ -30,14 +31,13 @@ import sys
 import tempfile
 from datetime import datetime
 from email.utils import getaddresses, parseaddr, parsedate_to_datetime
-from html.parser import HTMLParser
-from urllib.parse import urlparse
+from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.environ.get("RMINBOX_DATA") or os.path.expanduser("~/.config/rminbox")
 QUERY = os.environ.get("RMINBOX_QUERY", "category:primary newer_than:2d")
 FOLDER = os.environ.get("RMINBOX_FOLDER", "/Inbox")
-TYPST = os.environ.get("TYPST", "typst")
 RMAPI = os.environ.get("RMAPI", "rmapi")
 
 # Invisible characters that newsletters stuff into their preview text.
@@ -48,6 +48,21 @@ JUNK = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff\u034f\u00ad"), Non
 
 def tidy(s):
     return re.sub(r"[ \t\r\f\v\u00a0]+", " ", s.translate(JUNK)).strip()
+
+
+URL = r"(?:https?://|www\.)[^\s<>\"]+"
+
+
+def domain(url):
+    return urlparse(url if "//" in url else "//" + url).netloc
+
+
+def delink(s):
+    """Long links are noise on paper. "Label <url>" keeps the label; a bare url becomes its domain."""
+    s = re.sub(r"(?<=\S)[ \t]*<(?:" + URL + r"|mailto:[^\s>]+)>", "", s)
+    s = re.sub(r"<(" + URL + r")>", lambda m: domain(m[1]), s)
+    # A bare url's trailing punctuation belongs to the sentence.
+    return re.sub(URL, lambda m: domain(m[0].rstrip(".,;:!?)]")) + m[0][len(m[0].rstrip(".,;:!?)]")):], s)
 
 
 def plain_blocks(text):
@@ -107,100 +122,11 @@ def join_wrapped(text):
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
 
 
-class HTMLBlocks(HTMLParser):
-    """HTML mail -> blocks: paragraphs, headings, list items and quotes; layout tables flattened."""
-
-    BLOCK = {"p", "div", "tr", "table", "section", "article", "header", "footer", "center",
-             "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote", "pre", "ul", "ol", "hr", "td"}
-    SKIP = {"style", "script", "head", "title", "noscript", "template"}
-
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.blocks, self.buf, self.kind = [], [], "p"
-        self.skip = self.quote = self.pre = 0
-        self.href = None
-        self.hidden = []  # one flag per open element that hides its content
-
-    def flush(self):
-        text = "".join(self.buf)
-        self.buf = []
-        if self.pre:
-            text = text.strip("\n")
-        else:
-            text = "\n".join(tidy(x) for x in text.split("\n")).strip()
-            text = re.sub(r"\n{2,}", "\n", text)
-        if not text:
-            return
-        kind = "quote" if self.quote else self.kind
-        last = self.blocks[-1] if self.blocks else None
-        if last and last["kind"] == kind == "quote":
-            last["text"] += "\n\n" + text
-        elif not (last and last["text"] == text):
-            self.blocks.append({"kind": kind, "text": text})
-
-    def handle_starttag(self, tag, attrs):
-        a = dict(attrs)
-        style = (a.get("style") or "").replace(" ", "").lower()
-        hide = "display:none" in style or "max-height:0" in style or tag in self.SKIP
-        if tag not in ("br", "img", "hr", "meta", "link", "input"):
-            self.hidden.append(hide)
-        if hide:
-            self.skip += 1
-            return
-        if self.skip:
-            return
-        if tag == "br":
-            self.buf.append("\n")
-        elif tag == "a":
-            self.href = a.get("href")
-            self.link_start = len(self.buf)
-        elif tag in self.BLOCK:
-            self.flush()
-            self.kind = {"li": "li", "pre": "pre"}.get(tag, "h" if re.match(r"h\d", tag) else "p")
-            if tag == "blockquote" or "gmail_quote" in (a.get("class") or ""):
-                self.quote += 1
-                self.hidden[-1] = "quote"
-            if tag == "pre":
-                self.pre += 1
-
-    def handle_endtag(self, tag):
-        if tag in ("br", "img", "hr", "meta", "link", "input"):
-            return
-        flag = self.hidden.pop() if self.hidden else False
-        if flag is True:
-            self.skip -= 1
-            return
-        if self.skip:
-            return
-        if tag == "a":
-            text = "".join(self.buf[self.link_start:]).strip()
-            if re.match(r"^(https?://|www\.)\S+$", text):
-                # A bare URL is noise on paper; keep only where it points.
-                self.buf[self.link_start:] = [urlparse(text if "//" in text else "//" + text).netloc]
-            self.href = None
-        elif tag in self.BLOCK:
-            self.flush()
-            if flag == "quote":
-                self.quote -= 1
-            if tag == "pre":
-                self.pre -= 1
-            self.kind = "p"
-
-    def handle_data(self, data):
-        if not self.skip:
-            self.buf.append(data if self.pre else data.replace("\n", " "))
-
-    def close(self):
-        super().close()
-        self.flush()
-        return self.blocks
-
-
 # ----------------------------------------------------------------- one message
 
 
 def describe(raw, mailbox="Inbox"):
-    """RFC 822 bytes -> the data mail.typ lays out."""
+    """RFC 822 bytes -> header fields plus the body: the email's own HTML, or plain-text blocks."""
     msg = email.message_from_bytes(raw, policy=email.policy.default)
     name, addr = parseaddr(str(msg.get("From", "")))
     to = [n or a for n, a in getaddresses([str(v) for v in msg.get_all("To", []) + msg.get_all("Cc", [])])]
@@ -210,53 +136,155 @@ def describe(raw, mailbox="Inbox"):
         when = parsedate_to_datetime(msg["Date"]).astimezone()
     except (TypeError, ValueError):
         when = datetime.now().astimezone()
-    html = msg.get_body(preferencelist=("html",))
-    plain = msg.get_body(preferencelist=("plain",))
-    if html is not None and (plain is None or len(plain.get_content().strip()) < 40):
-        p = HTMLBlocks()
-        p.feed(html.get_content())
-        blocks = p.close()
-    else:
-        blocks = plain_blocks(plain.get_content()) if plain is not None else []
-    attachments = [p.get_filename() for p in msg.iter_attachments() if p.get_filename()]
-    subject = tidy(str(msg.get("Subject", ""))) or "(no subject)"
-    # HTML mail often repeats the subject as its first heading.
-    if blocks and blocks[0]["text"].casefold() == re.sub(r"^((re|fwd?):\s*)+", "", subject, flags=re.I).casefold():
-        blocks.pop(0)
-    # Consecutive items make one list.
-    grouped = []
-    for b in blocks:
-        if b["kind"] == "li":
-            if not (grouped and grouped[-1]["kind"] == "list"):
-                grouped.append({"kind": "list", "items": []})
-            grouped[-1]["items"].append(b["text"])
-        else:
-            grouped.append(b)
-    blocks = grouped
-    sample = subject + " ".join(b.get("text", "") for b in blocks[:6])
-    cyr = len(re.findall(r"[\u0400-\u04ff]", sample))
-    return {
-        "subject": subject,
+    data = {
+        "subject": tidy(str(msg.get("Subject", ""))) or "(no subject)",
         "from_name": tidy(name) or addr,
         "from_addr": addr if name else "",
         "to": to,
         "date": when.strftime("%a %-d %b %Y · %H:%M"),
-        "when": when.isoformat(),
         "mailbox": mailbox,
-        "lang": "ru" if cyr > len(sample) / 8 else "en",
-        "blocks": blocks or [{"kind": "p", "text": "(no text)"}],
-        "attachments": attachments,
+        # Inline images (with a Content-ID) are part of the body, not attachments.
+        "attachments": [p.get_filename() for p in msg.iter_attachments()
+                        if p.get_filename() and not p.get("Content-ID")],
     }
+    html = msg.get_body(preferencelist=("html",))
+    if html is not None:
+        data["html"] = inline_images(msg, html.get_content())
+        return data
+    plain = msg.get_body(preferencelist=("plain",))
+    # Links go before lines are joined: a long link makes a short line look wrapped.
+    blocks = plain_blocks(delink(plain.get_content())) if plain is not None else []
+    data["blocks"] = blocks or [{"kind": "p", "text": "(no text)"}]
+    return data
+
+
+def inline_images(msg, html):
+    """Point cid: references at the attached images themselves, as data URLs."""
+    cids = {}
+    for part in msg.walk():
+        cid = part.get("Content-ID")
+        if cid and part.get_content_maintype() == "image":
+            b64 = base64.b64encode(part.get_payload(decode=True) or b"").decode()
+            cids[cid.strip("<> ")] = f"data:{part.get_content_type()};base64,{b64}"
+    return re.sub(r"cid:([^\"'\s)>]+)", lambda m: cids.get(unquote(m[1]), m[0]), html)
+
+
+# ------------------------------------------------------------------ the page
+
+# The Paper Pro's screen, so a page opens at 100%.
+PAGE_W, PAGE_H = 179.7, 239.6  # mm
+MM = 96 / 25.4  # CSS px per mm
+
+FONTS = Path(HERE, "fonts")
+CSS = """
+@font-face { font-family: "RM Literata"; src: url("%(f)s/Literata7pt-Regular.ttf"); }
+@font-face { font-family: "RM Literata"; font-style: italic; src: url("%(f)s/Literata7pt-Italic.ttf"); }
+@font-face { font-family: "RM Literata"; font-weight: 600; src: url("%(f)s/Literata7pt-SemiBold.ttf"); }
+@font-face { font-family: "RM Literata"; font-weight: 600; font-style: italic; src: url("%(f)s/Literata7pt-SemiBoldItalic.ttf"); }
+@font-face { font-family: "RM Literata Display"; font-weight: 600; src: url("%(f)s/Literata-SemiBold.ttf"); }
+@font-face { font-family: "RM Plex Mono"; src: url("%(f)s/IBMPlexMono-Regular.ttf"); }
+
+/* The header and footer sit inside the email's own page: shield them from its styles. */
+#rm-head, #rm-head *, #rm-foot, #rm-foot * { all: revert; box-sizing: border-box; }
+/* Unhinted outlines: hinting snaps Literata's capitals to uneven spacing. */
+#rm-head, #rm-foot, #rm-text { text-rendering: geometricPrecision; }
+#rm-head { display: block; margin: 0 0 6mm; padding: 0 0 3mm; border-bottom: 0.4pt solid #0f0f0f;
+  font: 9.4pt/1.4 "RM Literata", serif; color: #0f0f0f; text-align: left; background: #fff; }
+#rm-head .rm-mast, #rm-foot { font: 6.4pt/1.6 "RM Plex Mono", monospace; letter-spacing: 0.06em; color: #5f5f5f; }
+#rm-head .rm-mast { display: flex; justify-content: space-between; text-transform: uppercase; margin: 0 0 7mm; }
+#rm-head h1 { font: 600 15.5pt/1.15 "RM Literata Display", serif; letter-spacing: -0.01em;
+  margin: 0 0 3mm; width: 92%%; color: #0f0f0f; }
+#rm-head .rm-from i { font-style: italic; margin-right: 0.6em; }
+#rm-head .rm-from span, #rm-head .rm-to { font: 6.4pt "RM Plex Mono", monospace; color: #5f5f5f; letter-spacing: 0.06em; }
+#rm-foot { display: block; margin: 6mm 0 0; padding: 1mm 0 0; border-top: 0.3pt solid #5f5f5f; text-align: left; background: #fff; }
+#rm-foot div { color: #0f0f0f; }
+
+/* Plain-text mail, set in Literata. */
+#rm-text { font: 9.4pt/1.45 "RM Literata", serif; color: #0f0f0f; }
+#rm-text p { margin: 0 0 0.75em; }
+#rm-text h3 { font: 600 9.4pt/1.45 "RM Literata", serif; margin: 1.5em 0 0.8em; }
+#rm-text ul { margin: 0 0 0.75em; padding-left: 1.1em; list-style: "–  "; }
+#rm-text blockquote { margin: 1.2em 0; padding: 0.4mm 0 0.4mm 3.2mm; border-left: 0.5pt solid #5f5f5f;
+  color: #5f5f5f; font-size: 8.4pt; }
+#rm-text .rm-sig { margin-top: 1.4em; color: #5f5f5f; font-size: 8.4pt; }
+#rm-text pre { font: 7pt "RM Plex Mono", monospace; white-space: pre-wrap; }
+
+/* Email layouts assume a screen: keep pictures inside the page. */
+img { max-width: 100%% !important; height: auto !important; }
+"""
+
+
+def header_html(d):
+    e = htmllib.escape
+    to = f'<div class="rm-to">to {e(d["to"])}</div>' if d["to"] else ""
+    return (f'<header id="rm-head"><div class="rm-mast"><span>{e(d["date"])}</span><span>{e(d["mailbox"])}</span></div>'
+            f'<h1>{e(d["subject"])}</h1>'
+            f'<div class="rm-from"><i>{e(d["from_name"])}</i><span>{e(d["from_addr"])}</span></div>{to}</header>')
+
+
+def footer_html(d):
+    n = len(d["attachments"])
+    if not n:
+        return ""
+    names = "".join(f"<div>{htmllib.escape(a)}</div>" for a in d["attachments"])
+    return f'<footer id="rm-foot">{n} ATTACHMENT{"S" if n > 1 else ""}{names}</footer>'
+
+
+def text_html(blocks):
+    out = []
+    for b in blocks:
+        t = htmllib.escape(b.get("text", "")).replace("\n", "<br>")
+        out.append({"p": f"<p>{t}</p>", "h": f"<h3>{t}</h3>", "quote": f"<blockquote>{t}</blockquote>",
+                    "sig": f'<div class="rm-sig">{t}</div>', "pre": f"<pre>{t}</pre>"}.get(b["kind"], ""))
+        if b["kind"] == "li":
+            out.append(f"<ul><li>{t}</li></ul>")
+    return "".join(out).replace("</ul><ul>", "")
+
+
+def page_html(d):
+    """One HTML page: my header, then the email as its sender laid it out (or the plain text set in Literata)."""
+    style = "<style>" + CSS % {"f": FONTS.as_uri()} + "</style>"
+    head, foot = header_html(d), footer_html(d)
+    if "blocks" in d:
+        return (f'<!doctype html><meta charset="utf-8">{style}'
+                f'<body style="margin:0">{head}<main id="rm-text">{text_html(d["blocks"])}</main>{foot}</body>')
+    doc = re.sub(r'\sloading=["\']?lazy["\']?', "", d["html"], flags=re.I)  # print every picture
+    # A link whose text is its own long address shows just the domain.
+    doc = re.sub(r"(<a\b[^>]*>)\s*(" + URL + r")\s*(</a>)", lambda m: m[1] + domain(htmllib.unescape(m[2])) + m[3],
+                 doc, flags=re.I)
+    if re.search(r"<body[^>]*>", doc, re.I):
+        doc = re.sub(r"<body[^>]*>", lambda m: m[0] + head, doc, count=1, flags=re.I)
+    else:
+        doc = head + doc
+    # The meta goes first so it beats the email's own charset; the style goes last so it wins ties.
+    return '<meta charset="utf-8">' + doc + foot + style
 
 
 def render(data, pdf):
-    with tempfile.TemporaryDirectory() as tmp:
-        path = os.path.join(tmp, "mail.json")
-        with open(path, "w") as f:
-            json.dump(data, f)
-        subprocess.run([TYPST, "compile", "--root", "/", "--font-path", os.path.join(HERE, "fonts"),
-                        "--ignore-system-fonts", "--input", "data=" + path,
-                        os.path.join(HERE, "mail.typ"), pdf], check=True)
+    from playwright.sync_api import TimeoutError as Timeout, sync_playwright
+
+    plain = "blocks" in data
+    side, top, bottom = (19, 17, 17) if plain else (10, 12, 14)
+    width = (PAGE_W - 2 * side) * MM
+    with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
+        page_file = Path(tmp, "mail.html")
+        page_file.write_text(page_html(data), encoding="utf-8")
+        browser = pw.chromium.launch()
+        # The email's own scripts never run.
+        page = browser.new_page(java_script_enabled=False, viewport={"width": int(width), "height": 100})
+        try:
+            page.goto(page_file.as_uri(), wait_until="networkidle", timeout=30000)
+        except Timeout:
+            pass  # print with whatever pictures arrived
+        # A layout wider than the page is scaled down to fit rather than cut off.
+        scale = max(0.4, min(1.0, width / page.evaluate("document.documentElement.scrollWidth")))
+        pages = page.evaluate("document.documentElement.scrollHeight") * scale / ((PAGE_H - top - bottom) * MM)
+        numbers = ('<div style="width:100%;text-align:center;font:6pt monospace;color:#5f5f5f">'
+                   '<span class="pageNumber"></span> / <span class="totalPages"></span></div>')
+        page.pdf(path=pdf, width=f"{PAGE_W}mm", height=f"{PAGE_H}mm", scale=scale, print_background=True,
+                 margin={"top": f"{top}mm", "bottom": f"{bottom}mm", "left": f"{side}mm", "right": f"{side}mm"},
+                 display_header_footer=pages > 1.02, header_template="<span></span>", footer_template=numbers)
+        browser.close()
 
 
 def doc_name(data):
