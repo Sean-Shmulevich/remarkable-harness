@@ -2,6 +2,7 @@
   "name": "Diary",
   "application": "run.sh",
   "qtfb": true,
+  "aspectRatio": "move",
   "supportsRotation": false,
   "disablesWindowedMode": true,
   "environment": {

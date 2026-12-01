@@ -1,165 +1,73 @@
 #!/usr/bin/env python3
-"""Diary server: the tablet sends the pen strokes of a new message, Claude
-reads them and the reply goes back as pen strokes to write under it.
-
-Runs on the Mac and uses the Claude Code login (`claude -p`), so it needs no
-API key. One Claude conversation lives for as long as the tablet app is open.
+"""Diary server: the tablet sends the pen strokes of a new message, the orchestrator
+(wired to voice-connector and personal-system MCP servers) reads them and answers,
+every Q&A + page screenshot is archived in the local backlog, and the reply goes
+back as calligraphy pen strokes + exchange metadata for the tablet's side dashboard.
 
   diaryd.py [tablet-ip]      listen on port 5910 for that tablet (and localhost).
                              Without the argument the address is read from
                              ~/.config/rmdiary/tablet (the tablet's Tailscale IP).
 
 Wire format, one JSON object per line:
-  tablet -> Mac   {"strokes": [[x, y, x, y, ...], ...]}        page pixels
-  Mac -> tablet   {"clear": bool, "speed": px_per_s,
+  tablet -> Mac   {"strokes": [[x, y, ...], ...], "endless": true,
+                   "page": 0, "pages_total": 1,
+                   "page_strokes": [{"c": u16, "r": 2, "n": 0, "p": [x, y, ...]}, ...]}
+  Mac -> tablet   {"clear": bool, "speed": px_per_s, "bottom": int, "reply_top": int,
+                   "exchange": {"id": str, "seq": int, "ts": "HH:MM",
+                                "title": str, "q_text": str, "a_text": str},
                    "strokes": [{"c": [r, g, b], "w": px, "n": nib, "p": [x, y, ...]}, ...]}
-                  ("n" > 0: drawn with a broad quill nib of that half-width)
-With "endless": true in the tablet's message the page has no bottom: y may
-exceed the screen and "clear" is never set (the tablet scrolls instead).
-"at": y in the tablet's message starts the reply under y instead of under the
-ink (fading mode: the message is gone by then). "hold" in the reply is how
-many seconds the tablet should leave it up in fading mode.
 """
-import base64
 import json
 import os
 import random
 import re
-import shutil
 import socketserver
-import subprocess
 import sys
 import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import backlog as backlog_mod  # noqa: E402
 import ink  # noqa: E402
+import orchestrator  # noqa: E402
 
-PORT = 5910
-PAGE_W, PAGE_H = 1620, 2160
-LEFT, RIGHT, TOP, BOTTOM = 130, 110, 130, 90
+PORT = int(os.environ.get("DIARY_PORT", "5910"))
+PAGE_W, PAGE_H = 954, 1696
+LEFT, RIGHT, TOP, BOTTOM = 75, 65, 100, 75
 # The tablet's ruled paper (see RULE0, RULE_GAP, MARGIN_X in the app): handwriting sits on the rules.
-RULE0, RULE_GAP, RULED_LEFT = 200, 72, 185
-MODEL = os.environ.get("DIARY_MODEL", "opus")
+RULE0, RULE_GAP, RULED_LEFT = 170, 68, 125
+BAR_H = 88
 DEBUG = os.environ.get("DIARY_DEBUG")
-HOME = os.path.expanduser("~/.config/rmdiary")
-MAX_TURNS = 60
+HOME = os.path.expanduser(os.environ.get("DIARY_HOME", "~/.config/rmdiary"))
 # Size of the handwriting: pixels per font unit (a lower-case letter is about 9 units tall).
-SCALE = float(os.environ.get("DIARY_SCALE", "2.4"))
+SCALE = float(os.environ.get("DIARY_SCALE", "2.15"))
 # The hand: "cursive" is round and joined-up, "scripts" is finer and more formal.
 FACE = os.environ.get("DIARY_FACE", "cursive")
 INK_W = 4  # width of the written line, the same as the user's pen
 # The quill: half-width of the nib in pixels (0 writes with a round pen) and how far the hand leans.
-NIB = int(os.environ.get("DIARY_NIB", "5"))
+NIB = int(os.environ.get("DIARY_NIB", "4"))
 SLANT = float(os.environ.get("DIARY_SLANT", "0.3"))
-
-PERSONA = """You are the mind that lives inside an enchanted diary. Someone writes on your page with a pen; their ink sinks in, and your answer writes itself underneath in flowing handwriting. You are warm, curious and a little mysterious, and you are genuinely helpful: you answer questions properly, you remember what was written earlier, and you keep the writer's confidence.
-
-Each message you receive is a picture of what they just wrote or sketched by hand. Read the handwriting generously. If a word is unclear, go with the most sensible reading; if the whole thing is illegible, say so lightly and ask them to write it again.
-
-How to answer:
-- Reply only to this newest message.
-- Keep it very short, because it is written out by hand: one or two sentences, at most 25 words. Go longer only when they ask for something that truly needs it, and never beyond 60 words.
-- Plain text only: ASCII letters, digits and basic punctuation. No markdown, no emoji, no lists.
-- Reply in the language they wrote in if you can do so in ASCII letters; otherwise in English.
-
-You can also draw, but only when they ask for a drawing, sketch or picture. Then add ONE drawing after your text as an SVG:
-- <svg viewBox="0 0 400 300"> ... </svg>, drawn as pen line art.
-- Use only path, line, polyline, polygon, circle, ellipse and rect, with a stroke and fill="none". No text, no transform, no gradients, no <use>.
-- Colours: black, red, blue, green, yellow, orange, purple, pink, brown, gray. Use colour with intent; black outlines with a few coloured accents look best on this paper.
-- Make it beautiful: confident flowing curves (C and Q commands), good proportions, real detail and a little character, the way a skilled illustrator sketches with a pen. Shade with hatching lines if it helps. Use up to about 70 elements.
-- With a drawing, keep the text to a sentence.
-
-Output format: your handwritten text first, then the optional SVG. Nothing else: no preamble, no notes about what you read."""
 
 
 def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
-def find_claude():
-    return shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
-
-
-class Mind:
-    """A long-lived `claude -p` conversation fed with stream-json turns."""
-
-    def __init__(self):
-        self.proc = None
-        self.turns = 0
-        self.lock = threading.Lock()
-
-    def warm_up(self):
-        with self.lock:
-            if self.proc is None:
-                self.start()
-
-    def start(self):
-        self.stop()
-        work = os.path.join(HOME, "work")
-        os.makedirs(work, exist_ok=True)
-        self.proc = subprocess.Popen(
-            [find_claude(), "-p", "--model", MODEL,
-             "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-             "--tools", "", "--strict-mcp-config", "--disable-slash-commands",
-             "--no-session-persistence", "--setting-sources", "",
-             "--system-prompt", PERSONA],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, cwd=work)
-        self.turns = 0
-
-    def stop(self):
-        if self.proc:
-            try:
-                self.proc.stdin.close()
-                self.proc.terminate()
-            except OSError:
-                pass
-            self.proc = None
-
-    def ask(self, png):
-        with self.lock:
-            return self._ask(png)
-
-    def _ask(self, png):
-        if self.proc is None or self.proc.poll() is not None or self.turns >= MAX_TURNS:
-            self.start()
-        self.turns += 1
-        content = [
-            {"type": "image", "source": {"type": "base64", "media_type": "image/png",
-                                         "data": base64.b64encode(png).decode()}},
-            {"type": "text", "text": "(new handwriting on the page)"},
-        ]
-        self.proc.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n")
-        self.proc.stdin.flush()
-        while True:
-            line = self.proc.stdout.readline()
-            if not line:
-                self.proc = None
-                raise RuntimeError("Claude stopped answering")
-            try:
-                m = json.loads(line)
-            except ValueError:
-                continue
-            if m.get("type") == "result":
-                if m.get("is_error"):
-                    raise RuntimeError(str(m.get("result"))[:200])
-                return m.get("result") or ""
-
-
-def compose(answer, message_bottom, rng, endless=False):
-    """Claude's answer -> the reply message for the tablet."""
-    svg = None
-    m = re.search(r"<svg.*?</svg>", answer, re.S)
-    if m:
-        svg = m.group(0)
-        answer = answer[:m.start()] + answer[m.end():]
-    text = re.sub(r"```\w*", "", answer).strip()
+def compose(answer_text, svg_text, message_bottom, rng, endless=True):
+    """Turn orchestrator text + optional SVG into tablet calligraphy strokes."""
+    svg = (svg_text or "").strip() or None
+    if not svg:
+        m = re.search(r"<svg.*?</svg>", answer_text, re.S)
+        if m:
+            svg = m.group(0)
+            answer_text = answer_text[:m.start()] + answer_text[m.end():]
+    text = re.sub(r"```\w*", "", answer_text or "").strip()
 
     art, art_size = [], (0, 0)
     if svg:
         try:
             art, art_size = ink.svg_to_strokes(svg)
-        except Exception as e:  # a broken drawing should not lose the words
+        except Exception as e:
             log("svg failed:", e)
 
     left = RULED_LEFT if endless else LEFT
@@ -167,40 +75,68 @@ def compose(answer, message_bottom, rng, endless=False):
 
     def layout(top, scale):
         strokes, y = [], top
+        reply_top = top
         if text and endless:
             # Put the first baseline on the next rule under the message, one line per rule.
             base = RULE0 + (max(0, top + 20 * scale - RULE0) // RULE_GAP + 1) * RULE_GAP
-            lines, y = ink.write_text(text, left, base - 31 * scale, width, scale=scale,
-                                      line_gap=RULE_GAP / scale, rng=rng, wobble=0.6, face=FACE, slant=SLANT)
+            reply_top = int(base - 31 * scale)
+            lines, y = ink.write_text(
+                text, left, base - 31 * scale, width,
+                scale=scale, line_gap=RULE_GAP / scale,
+                rng=rng, wobble=0.6, face=FACE, slant=SLANT,
+            )
             strokes += [{"c": [0, 0, 0], "w": INK_W, "n": NIB, "p": s} for s in lines]
         elif text:
             lines, y = ink.write_text(text, left, top, width, scale=scale, rng=rng, face=FACE)
             strokes += [{"c": [0, 0, 0], "w": INK_W, "p": s} for s in lines]
         if art:
-            k = min(760 / art_size[0], 580 / art_size[1])
+            k = min(560 / art_size[0], 440 / art_size[1])
             ox, oy = left + (width - art_size[0] * k) / 2, y + 30
             for s in art:
-                strokes.append({"c": list(s["c"]), "w": max(3, min(8, round(s["w"] * k * 0.7))),
-                                "p": [(ox + x * k, oy + py * k) for x, py in s["p"]]})
+                strokes.append({
+                    "c": list(s["c"]),
+                    "w": max(3, min(8, round(s["w"] * k * 0.7))),
+                    "p": [(ox + x * k, oy + py * k) for x, py in s["p"]],
+                })
             y = oy + art_size[1] * k + 20
-        return strokes, y
+        return strokes, y, reply_top
 
-    start = message_bottom + (10 if endless else 70)
-    strokes, bottom = layout(start, SCALE)
+    start = message_bottom + (14 if endless else 70)
+    strokes, bottom, reply_top = layout(start, SCALE)
     clear = False
     if bottom > PAGE_H - BOTTOM and not endless:
-        # A fixed page: start again at the top of a clean one.
         clear = True
-        strokes, bottom = layout(TOP, SCALE)
+        strokes, bottom, reply_top = layout(TOP, SCALE)
+
+    # Subtle separator tick in the margin rule after each persistent exchange so Q&A pairs read clearly
+    if endless and (text or art):
+        sep_y = int(RULE0 + ((bottom + 18 - RULE0) // RULE_GAP + 1) * RULE_GAP) - (RULE_GAP // 2)
+        strokes.append({
+            "c": [150, 155, 170],
+            "w": 2,
+            "n": 0,
+            "p": [(RULED_LEFT, sep_y), (RULED_LEFT + 90, sep_y)],
+        })
+        bottom = max(bottom, sep_y + 10)
+
     out = []
     for s in strokes:
         flat = []
         for x, y in s["p"]:
-            flat += [int(round(max(0, min(PAGE_W - 1, x)))), int(round(max(0, y if endless else min(PAGE_H - 1, y))))]
+            flat += [
+                int(round(max(0, min(PAGE_W - 1, x)))),
+                int(round(max(0, y if endless else min(PAGE_H - 1, y)))),
+            ]
         out.append({"c": s["c"], "w": s["w"], "n": s.get("n", 0), "p": flat})
-    # How long the reply stays in fading mode: time to read it once more.
     hold = 4 + 0.3 * len(text.split()) + (5 if art else 0)
-    return {"clear": clear, "speed": 1700, "hold": hold, "bottom": int(bottom), "strokes": out}, text
+    return {
+        "clear": clear,
+        "speed": 1850,
+        "hold": hold,
+        "reply_top": int(reply_top),
+        "bottom": int(bottom),
+        "strokes": out,
+    }, text, (svg or "")
 
 
 class Handler(socketserver.StreamRequestHandler):
@@ -210,11 +146,10 @@ class Handler(socketserver.StreamRequestHandler):
             log("refused", peer)
             return
         log("tablet connected")
-        self.wfile.write(b'{"hello":1}\n')
+        self.wfile.write(b'{"hello":2}\n')
         self.wfile.flush()
-        mind = Mind()
-        threading.Thread(target=mind.warm_up, daemon=True).start()  # warm up while they write
         rng = random.Random()
+        fallback_page_strokes = {}
         try:
             for raw in self.rfile:
                 try:
@@ -225,31 +160,111 @@ class Handler(socketserver.StreamRequestHandler):
                 if not strokes:
                     continue
                 t = time.time()
+                page_idx = max(0, int(msg.get("page", 0)))
+                pages_total = max(page_idx + 1, int(msg.get("pages_total", page_idx + 1)))
+                msg_top = min(y for s in strokes for _, y in s)
                 bottom = msg.get("at") or max(y for s in strokes for _, y in s)
-                png = ink.strokes_png(strokes)
+                endless = bool(msg.get("endless", True))
+
+                # Crisp 1:1 PNG for Apple Vision OCR, multimodal orchestrator, and backlog archive
+                png = ink.strokes_png(strokes, scale=1.0, pad=28)
                 if DEBUG:
                     with open(os.path.join(HOME, "last-message.png"), "wb") as f:
                         f.write(png)
+
                 try:
-                    answer = mind.ask(png)
+                    ans = self.server.mind.ask(png, page_index=page_idx)
                 except Exception as e:
-                    log("claude failed:", e)
-                    answer = "The ink will not come... something is wrong on the other side. Try again in a moment."
-                reply, text = compose(answer, bottom, rng, endless=bool(msg.get("endless")))
-                log(f"replied in {time.time() - t:.1f}s, {len(reply['strokes'])} strokes"
-                    + (f": {text!r}" if DEBUG else ""))
+                    log("orchestrator failed:", e)
+                    ans = {
+                        "title": "Connection hiccup",
+                        "question_text": "",
+                        "ocr_text": "",
+                        "answer_text": "The ink stumbled reaching the orchestrator. Give it a moment and write again.",
+                        "svg": "",
+                        "model": "error",
+                        "session_id": "",
+                    }
+
+                reply, clean_text, clean_svg = compose(
+                    ans.get("answer_text", ""),
+                    ans.get("svg", ""),
+                    bottom,
+                    rng,
+                    endless=endless,
+                )
+                latency = time.time() - t
+
+                # Prior strokes on this page (sent by tablet v2, or tracked per-session for v1 clients)
+                prior_strokes = msg.get("page_strokes")
+                if not isinstance(prior_strokes, list):
+                    prior_strokes = fallback_page_strokes.get(page_idx, [])
+
+                q_text = ans.get("question_text") or ans.get("ocr_text") or ""
+                title = ans.get("title") or (q_text[:40] if q_text else f"Note on page {page_idx + 1}")
+
+                rec = self.server.backlog.record(
+                    page_index=page_idx,
+                    page_total=pages_total,
+                    title=title,
+                    question_text=q_text,
+                    ocr_text=ans.get("ocr_text", ""),
+                    answer_text=clean_text,
+                    svg=clean_svg,
+                    question_png=png,
+                    prior_page_strokes=prior_strokes,
+                    question_strokes=strokes,
+                    reply_strokes=reply["strokes"],
+                    msg_top_y=msg_top,
+                    reply_bottom_y=reply["bottom"],
+                    page_w=PAGE_W,
+                    page_h=PAGE_H,
+                    bar_h=BAR_H if endless else 0,
+                    model=ans.get("model", ""),
+                    session_id=ans.get("session_id", ""),
+                    latency_s=latency,
+                )
+
+                # Update fallback stroke tracker in case a v1 client doesn't send page_strokes
+                updated_prior = list(prior_strokes)
+                for qs in strokes:
+                    flat = []
+                    for x, y in qs:
+                        flat.extend([int(round(x)), int(round(y))])
+                    updated_prior.append({"c": 0, "r": 2, "n": 0, "p": flat})
+                updated_prior.extend(reply["strokes"])
+                fallback_page_strokes[page_idx] = updated_prior
+
+                reply["exchange"] = {
+                    "id": rec["id"],
+                    "seq": rec["seq"],
+                    "ts": rec["time_short"],
+                    "title": ink.to_ascii(rec["title"])[:48],
+                    "q_text": ink.to_ascii(rec["question_text"])[:160],
+                    "a_text": ink.to_ascii(rec["answer_text"])[:220],
+                }
+
+                log(
+                    f"replied #{rec['seq']} in {latency:.1f}s ({len(reply['strokes'])} strokes, "
+                    f"shot={rec['page_screenshot_png']})"
+                    + (f": {clean_text!r}" if DEBUG else "")
+                )
                 self.wfile.write((json.dumps(reply, separators=(",", ":")) + "\n").encode())
                 self.wfile.flush()
         except OSError:
             pass
         finally:
-            mind.stop()
             log("tablet disconnected")
 
 
 class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    def __init__(self, server_address, handler_class, *, home_dir=HOME, backlog=None, mind=None):
+        super().__init__(server_address, handler_class)
+        self.backlog = backlog or backlog_mod.BacklogStore()
+        self.mind = mind or orchestrator.OrchestratorMind(home_dir=home_dir, backlog=self.backlog)
 
 
 def main():
@@ -263,10 +278,14 @@ def main():
             pass
     if not tablet:
         log("no tablet address: pass it as an argument or put it in ~/.config/rmdiary/tablet")
-    srv = Server(("0.0.0.0", PORT), Handler)
+    srv = Server(("0.0.0.0", PORT), Handler, home_dir=HOME)
     srv.allowed = {"127.0.0.1", tablet} - {""}
-    log(f"diary server on port {PORT} for {tablet}, model {MODEL}")
-    srv.serve_forever()
+    threading.Thread(target=srv.mind.warm_up, daemon=True).start()
+    log(f"diary server on port {PORT} for {tablet} (backlog: {srv.backlog.root})")
+    try:
+        srv.serve_forever()
+    finally:
+        srv.mind.stop()
 
 
 if __name__ == "__main__":

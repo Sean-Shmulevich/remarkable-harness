@@ -6,10 +6,11 @@
 set -e
 OUT=${1:-shot.png}
 DELAY=${2:-0}
-ssh rm "rm -f /tmp/rm-shot.png
+RM_HOST=${RM_HOST:-remarkable}
+ssh "$RM_HOST" "rm -f /tmp/rm-shot.png
 echo '>etakeScreenshot:/tmp/rm-shot.png,$DELAY' > /run/xovi-mb
 timeout 10 cat /run/xovi-mb-out >/dev/null
 i=0; while [ ! -s /tmp/rm-shot.png ] && [ \$i -lt 20 ]; do sleep 0.5; i=\$((i+1)); done
 test -s /tmp/rm-shot.png"
-scp -q rm:/tmp/rm-shot.png "$OUT"
+ssh "$RM_HOST" "cat /tmp/rm-shot.png" > "$OUT"
 echo "$OUT"

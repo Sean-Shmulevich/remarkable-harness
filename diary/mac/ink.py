@@ -390,3 +390,143 @@ def strokes_png(strokes, scale=0.5, pad=24):
     raw = b"".join(b"\x00" + bytes(r) for r in img)
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+# ---------------------------------------------------------------- full page RGB screenshot renderer
+
+
+def _rgb565_to_rgb(c):
+    """Convert u16 RGB565 (as stored in tablet pages.json) or [r, g, b] list to (r, g, b)."""
+    if isinstance(c, (list, tuple)) and len(c) == 3:
+        return (int(c[0]) & 255, int(c[1]) & 255, int(c[2]) & 255)
+    v = int(c) & 0xFFFF
+    r5 = (v >> 11) & 0x1F
+    g6 = (v >> 5) & 0x3F
+    b5 = v & 0x1F
+    return ((r5 * 255 + 15) // 31, (g6 * 255 + 31) // 63, (b5 * 255 + 15) // 31)
+
+
+def render_page_png(
+    page_strokes,
+    page_w=954,
+    page_h=1696,
+    scroll_y=0,
+    rule0=170,
+    rule_gap=68,
+    margin_x=105,
+    bar_h=88,
+    page_label="",
+    exchanges_count=0,
+):
+    """Render an exact RGB PNG screenshot of a Diary page (ruled paper, margin, user ink, quill nibs, SVG colour).
+
+    `page_strokes` is a list of dicts matching either tablet `pages.json` (`{"c": u16, "r": int, "n": int, "p": [x,y,...]}`)
+    or wire reply strokes (`{"c": [r,g,b], "w": int, "n": int, "p": [x,y,...]}`).
+    When `bar_h > 0`, draws the bottom notebook bar (`Index`, `< 1/1 >`, `+ Page`, `Wipe`) matching the tablet screen.
+    """
+    w, h = int(page_w), int(page_h)
+    floor_y = h - bar_h if bar_h > 0 else h
+    row_bytes = w * 3
+
+    # Prebuild one white row with the red margin line, and one ruled row with blue-grey rule + red margin.
+    white_row = bytearray(b"\xff" * row_bytes)
+    rule_row = bytearray([165, 182, 219] * w)
+    for mx in range(max(0, margin_x), min(w, margin_x + 2)):
+        off = mx * 3
+        white_row[off:off + 3] = bytes((218, 155, 155))
+        rule_row[off:off + 3] = bytes((218, 155, 155))
+
+    rows = []
+    for yy in range(floor_y):
+        py = yy + scroll_y
+        is_rule = py >= rule0 and (py - rule0) % rule_gap < 2
+        rows.append(bytearray(rule_row if is_rule else white_row))
+    for yy in range(floor_y, h):
+        if yy in (floor_y + 1, floor_y + 2):
+            rows.append(bytearray([132, 130, 132] * w))
+        else:
+            rows.append(bytearray(b"\xff" * row_bytes))
+
+    def put_px(px, py, r, g, b, max_y):
+        if 0 <= px < w and 0 <= py < max_y:
+            row = rows[py]
+            off = px * 3
+            row[off] = r
+            row[off + 1] = g
+            row[off + 2] = b
+
+    def touch(cx, cy, rad, nib, rgb, max_y):
+        reach = max(rad, nib) + 1
+        if cy + reach < 0 or cy - reach >= max_y or cx + reach < 0 or cx - reach >= w:
+            return
+        r, g, b = rgb
+        if nib > 0:
+            for k in range(-nib, nib + 1):
+                px = cx + (k * 77) // 100
+                py = cy - (k * 64) // 100
+                put_px(px, py, r, g, b, max_y)
+                put_px(px + 1, py, r, g, b, max_y)
+                put_px(px, py + 1, r, g, b, max_y)
+        else:
+            lim = rad * rad + rad // 2
+            for dy in range(-rad, rad + 1):
+                py = cy + dy
+                if 0 <= py < max_y:
+                    row = rows[py]
+                    dy2 = dy * dy
+                    for dx in range(-rad, rad + 1):
+                        if dx * dx + dy2 <= lim:
+                            px = cx + dx
+                            if 0 <= px < w:
+                                off = px * 3
+                                row[off] = r
+                                row[off + 1] = g
+                                row[off + 2] = b
+
+    for s in page_strokes:
+        raw_pts = s.get("p") or []
+        if not raw_pts:
+            continue
+        if isinstance(raw_pts[0], (list, tuple)):
+            pts = [(int(round(x)), int(round(y)) - scroll_y) for x, y in raw_pts]
+        else:
+            pts = [(int(raw_pts[i]), int(raw_pts[i + 1]) - scroll_y) for i in range(0, len(raw_pts) - 1, 2)]
+        if not pts:
+            continue
+        ys = [p[1] for p in pts]
+        if max(ys) < -12 or min(ys) > floor_y + 12:
+            continue
+        rgb = _rgb565_to_rgb(s.get("c", 0))
+        rad = int(s["r"]) if "r" in s else max(1, min(4, int(s.get("w", 4)) // 2))
+        nib = max(0, min(12, int(s.get("n", 0))))
+        touch(pts[0][0], pts[0][1], rad, nib, rgb, floor_y)
+        for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+            n = max(abs(bx - ax), abs(by - ay), 1)
+            for k in range(1, n + 1):
+                touch(ax + (bx - ax) * k // n, ay + (by - ay) * k // n, rad, nib, rgb, floor_y)
+
+    # Render bottom bar labels at their exact column positions matching the tablet bar
+    if bar_h > 0:
+        cols = [
+            (36, f"Q&A ({exchanges_count})"),
+            (272, "<"),
+            (378, page_label or "1/1"),
+            (524, ">"),
+            (614, "+ Page"),
+            (814, "Wipe"),
+        ]
+        for cx, txt in cols:
+            bar_strokes, _ = write_text(txt, cx, floor_y + 20, 220, scale=1.55, face="scripts", wobble=0.0, slant=0.0)
+            for bs in bar_strokes:
+                pts = [(int(round(x)), int(round(y))) for x, y in bs]
+                for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+                    n = max(abs(bx - ax), abs(by - ay), 1)
+                    for k in range(0, n + 1):
+                        touch(ax + (bx - ax) * k // n, ay + (by - ay) * k // n, 1, 0, (40, 40, 40), h)
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    raw = b"".join(b"\x00" + bytes(r) for r in rows)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))

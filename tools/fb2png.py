@@ -1,10 +1,10 @@
-"""Convert a reMarkable qtfb framebuffer dump (1620x2160 RGB565 LE) to PNG."""
+"""Convert a reMarkable qtfb framebuffer dump (RGB565 LE) to PNG."""
 import struct
 import sys
 import zlib
 
-W, H = 1620, 2160
 raw = open(sys.argv[1], 'rb').read()
+W, H = (954, 1696) if len(raw) == 954 * 1696 * 2 else (1620, 2160)
 step = int(sys.argv[3]) if len(sys.argv) > 3 else 1  # downscale factor
 rows = bytearray()
 for y in range(0, H, step):

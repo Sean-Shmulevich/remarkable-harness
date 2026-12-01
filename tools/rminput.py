@@ -12,10 +12,10 @@ import base64
 import struct
 import subprocess
 
-SCREEN_W, SCREEN_H = 1620, 2160
+SCREEN_W, SCREEN_H = 954, 1696
 
-TOUCH_DEV, TOUCH_W, TOUCH_H = "/dev/input/event3", 2064, 2832   # "Elan touch input"
-PEN_DEV, PEN_W, PEN_H = "/dev/input/event2", 11180, 15340       # "Elan marker input"
+TOUCH_DEV, TOUCH_W, TOUCH_H = "/dev/input/event3", 1248, 2208   # "Elan touch input" (Paper Pro Move)
+PEN_DEV, PEN_W, PEN_H = "/dev/input/event2", 6760, 11960        # "Elan marker input" (Paper Pro Move)
 
 EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
 BTN_TOOL_PEN, BTN_TOUCH = 320, 330
@@ -43,7 +43,7 @@ def send(device, frames, pause_s):
         if i < len(frames) - 1:
             lines.append("usleep %d" % int(pause_s * 1e6))
     lines.append("rm -rf $D")
-    subprocess.run(["ssh", "rm", "sh -s"], input="\n".join(lines).encode(), check=True)
+    subprocess.run(["ssh", "remarkable", "sh -s"], input="\n".join(lines).encode(), check=True)
 
 
 # --- finger (multitouch protocol B) ---

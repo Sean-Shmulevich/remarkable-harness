@@ -91,32 +91,29 @@ The Mac app is signed with the keychain certificate "rmscreen local signing", so
 
 ## Diary details
 
-Open **Diary** in AppLoad. It is a bare page with nothing else on screen. Write with the pen and stop for about 3 seconds:
+Open **Diary** in AppLoad (ported here to the 7.3" reMarkable Paper Pro Move, `954 × 1696` RGB565). It opens directly onto persistent ruled notebook paper — ink never disappears on its own:
 
-1. Your message dissolves into the paper.
-2. Three dots show while the answer is on its way.
-3. The answer is written at the top of the page with a quill: a slanted hand with thick and thin strokes.
-4. It stays a few seconds, longer for longer answers, then dissolves. Writing again makes it go at once.
+1. Write anywhere on the ruled page with the pen and pause for ~2.8 seconds.
+2. Three dots animate on the next rule while your note goes to the Mac orchestrator.
+3. The answer writes itself underneath in slanted broad-nib calligraphy (plus optional colour SVG sketches), followed by a subtle separator mark, and stays permanently in `/home/root/.local/share/diary/pages.json`.
 
-**Notebook mode** keeps the ink instead. Hold a finger in the bottom left corner for 2 seconds to open it. It has ruled paper, pages, finger scrolling on long pages and a bar at the bottom: `<` and `>` turn pages, `+` adds one, **Wipe** (tap twice) clears the page, **Diary** goes back. Notebook pages are saved on the tablet in `/home/root/.local/share/diary/pages.json`.
+**Navigating past exchanges on the tablet:**
+- **Side Dashboard (`Q&A (N)`):** Tap `Q&A` in the bottom-left bar to open a 580px slide-over History drawer listing every previous Question & Answer pair across all pages (newest first, finger-scrollable). Tap any Q&A card with pen or finger to jump straight to that page and scroll offset.
+- **Scrolling & pages:** Drag up or down with one finger on long pages (with a right-edge scroll position thumb and left-margin `#N / HH:MM` turn stamps). Use `<` / `>` to step through pages, tap `1/N` to toggle between the top and latest ink on the current page, `+Page` to start a clean page, and `Wipe` (`Sure?`) to clear only the active tablet page while preserving the Mac backlog.
 
 - **How it works:**
-  - The tablet app (`diary/tablet`) reads the pen straight from the digitizer, records strokes and replays the strokes it is sent.
-  - It sends the new strokes to `diary/mac/diaryd.py` on the Mac, port 5910, through `tailscale nc`.
-  - The server turns the strokes into a picture and gives it to `claude -p`, using the Claude Code login on the Mac, so it needs no API key.
-  - It turns the answer into pen strokes: text through a single-line Hershey font drawn with a broad nib, drawings from the SVG line art Claude writes.
-- **Memory:** one Claude conversation lasts for as long as the app stays open. Closing the app starts a fresh one.
+  - **Orchestrator backend (`diary/mac/orchestrator.py`):** Instead of `claude -p`, `diaryd.py` runs a persistent `codex exec` / `codex exec resume` orchestrator session wired through a loopback-only MCP gateway (`LoopbackMcpGateway`) to the live `voice-connector` (`127.0.0.1:7820`) and `personal-system` (`127.0.0.1:8660/mcp`) servers, loading house rules from `~/.config/voice-connector/orchestrator.md`. When `ps-ocr-v2` / `ps-ocr` is installed on macOS, on-device Apple Vision OCR supplies an instant text hint alongside the multimodal handwriting PNG.
+  - **Q&A + Screenshot Backlog (`diary/mac/backlog.py`):** Every turn is archived outside the repo in `~/Library/Application Support/rmdiary/backlog/` (`DIARY_BACKLOG_DIR`), storing `question-ink.png`, a full `954 × 1696` `page-screenshot.png` (plus `page-full.png` when scrolled), `exchange.json`, append-only `backlog.jsonl`, `BACKLOG.md`, and a searchable `index.html` gallery.
 - **Settings on the Mac** (environment variables for `diary/mac/start.sh`):
-  - `DIARY_MODEL`: `opus` (default, draws better) or `sonnet` (faster). Text takes about 2 seconds, a drawing about 25.
-  - `DIARY_SCALE` (2.4), `DIARY_FACE` (`cursive` or `scripts`), `DIARY_NIB` (5; 0 is a round pen), `DIARY_SLANT` (0.3): the handwriting.
-  - The persona, reply length and drawing rules are the `PERSONA` text in `diaryd.py`. Drawings are made only when asked for.
+  - `DIARY_MODEL`: overrides `codexDefaultModel` from `~/.config/voice-connector/config.json`.
+  - `DIARY_BACKLOG_DIR`: custom directory for the Q&A + screenshot backlog.
+  - `DIARY_SCALE` (2.15), `DIARY_FACE` (`cursive` or `scripts`), `DIARY_NIB` (4; 0 is a round pen), `DIARY_SLANT` (0.3): the handwriting.
 - **Settings on the tablet** (in the app's `run.sh`):
   - `DIARY_PAUSE_MS` (2800): how long the pen must rest before a message is sent.
   - `DIARY_REFRESH`: `ufast` (default), `fast` or `default` screen mode.
   - The Mac's Tailscale address is read from `/home/root/.config/diary/host`. Create that file once.
   - On the Mac, the tablet's Tailscale address goes in `~/.config/rmdiary/tablet` (or pass it to `start.sh`).
-- **Try it without the tablet:** `diary/mac/test_client.py "Draw me an owl" page.png` saves a picture of the page with the reply.
-- **Limits:** replies use ASCII letters only, and the server accepts connections only from the tablet's address and from the Mac itself.
+- **Try it without the tablet:** `diary/mac/test_client.py "What sessions are running?" page.png` saves a full-resolution `954 × 1696` picture of the page with the reply. Automated tests: `python3 diary/mac/test_diary.py -v`.
 - **Why the bar is at the bottom:** AppLoad shows its own title bar with a close button over the top of the screen when the top is touched.
 - **Fonts:** `diary/mac/fonts/*.jhf` are the Hershey fonts (free to use; credit: A. V. Hershey, U.S. National Bureau of Standards).
 

@@ -12,5 +12,6 @@ set -e
 SRC=$(cd "$1" && pwd)
 NAME=$(basename "$SRC")
 DEST=$2
+RM_HOST=${RM_HOST:-remarkable}
 COPYFILE_DISABLE=1 tar -C "$(dirname "$SRC")" --uid 0 --gid 0 --no-xattrs -cf - "$NAME" \
-  | ssh rm "mkdir -p '$DEST' && tar -C '$DEST' -xf - && ls -ldn '$DEST/$NAME' /home/root"
+  | ssh "$RM_HOST" "mkdir -p '$DEST' && tar -C '$DEST' -xf - && ls -ldn '$DEST/$NAME' /home/root"
