@@ -417,6 +417,8 @@ def render_page_png(
     bar_h=88,
     page_label="",
     exchanges_count=0,
+    ruled=True,
+    mode="scroll",
 ):
     """Render an exact RGB PNG screenshot of a Diary page (ruled paper, margin, user ink, quill nibs, SVG colour).
 
@@ -428,18 +430,19 @@ def render_page_png(
     floor_y = h - bar_h if bar_h > 0 else h
     row_bytes = w * 3
 
-    # Prebuild one white row with the red margin line, and one ruled row with blue-grey rule + red margin.
+    # Prebuild one white row (with optional red margin line) and one ruled row.
     white_row = bytearray(b"\xff" * row_bytes)
-    rule_row = bytearray([165, 182, 219] * w)
-    for mx in range(max(0, margin_x), min(w, margin_x + 2)):
-        off = mx * 3
-        white_row[off:off + 3] = bytes((218, 155, 155))
-        rule_row[off:off + 3] = bytes((218, 155, 155))
+    rule_row = bytearray(([165, 182, 219] * w) if ruled else (b"\xff" * row_bytes))
+    if ruled:
+        for mx in range(max(0, margin_x), min(w, margin_x + 2)):
+            off = mx * 3
+            white_row[off:off + 3] = bytes((218, 155, 155))
+            rule_row[off:off + 3] = bytes((218, 155, 155))
 
     rows = []
     for yy in range(floor_y):
         py = yy + scroll_y
-        is_rule = py >= rule0 and (py - rule0) % rule_gap < 2
+        is_rule = ruled and py >= rule0 and (py - rule0) % rule_gap < 2
         rows.append(bytearray(rule_row if is_rule else white_row))
     for yy in range(floor_y, h):
         if yy in (floor_y + 1, floor_y + 2):
@@ -507,14 +510,21 @@ def render_page_png(
 
     # Render bottom bar labels at their exact column positions matching the tablet bar
     if bar_h > 0:
-        cols = [
-            (36, f"Q&A ({exchanges_count})"),
-            (272, "<"),
-            (378, page_label or "1/1"),
-            (524, ">"),
-            (614, "+ Page"),
-            (814, "Wipe"),
-        ]
+        if mode == "fade":
+            cols = [
+                (36, f"Q&A ({exchanges_count})"),
+                (278, "Mode: Fade"),
+                (790, "Clear"),
+            ]
+        else:
+            cols = [
+                (28, f"Q&A ({exchanges_count})"),
+                (234, "Scroll"),
+                (422, "<"),
+                (508, page_label or "1/1"),
+                (648, ">"),
+                (768, "Wipe"),
+            ]
         for cx, txt in cols:
             bar_strokes, _ = write_text(txt, cx, floor_y + 20, 220, scale=1.55, face="scripts", wobble=0.0, slant=0.0)
             for bs in bar_strokes:

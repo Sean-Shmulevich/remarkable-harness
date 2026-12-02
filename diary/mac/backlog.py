@@ -86,6 +86,7 @@ class BacklogStore:
         page_w=954,
         page_h=1696,
         bar_h=88,
+        mode="scroll",
         model="",
         session_id="",
         latency_s=0.0,
@@ -109,28 +110,61 @@ class BacklogStore:
             abs_dir = os.path.join(self.root, rel_dir)
             os.makedirs(abs_dir, mode=0o700, exist_ok=True)
 
-            # Combine full page strokes (prior + new question + new reply)
-            combined_strokes = list(prior_page_strokes or [])
-            for qs in (question_strokes or []):
-                flat = []
-                for x, y in qs:
-                    flat.extend([int(round(x)), int(round(y))])
-                if flat:
-                    combined_strokes.append({"c": 0, "r": 2, "n": 0, "p": flat})
-            for rs in (reply_strokes or []):
-                combined_strokes.append(rs)
-
-            # Frame the viewport so both the question and the quill reply are visible cleanly
+            is_fade = (mode == "fade")
             floor_y = page_h - bar_h
-            span = max(0, int(reply_bottom_y) - int(msg_top_y))
-            if int(reply_bottom_y) <= floor_y - 30:
-                view_scroll = 0
-            elif span <= floor_y - 110:
-                view_scroll = max(0, int(msg_top_y) - 60)
-            else:
-                view_scroll = max(0, int(reply_bottom_y) - (floor_y - 60))
 
-            page_label = f"{page_index + 1}/{max(page_total, page_index + 1)}"
+            if is_fade:
+                # In Fade mode, the user may have written underneath a prior AI answer while the new
+                # AI answer writes at the top of a clean slate. Stack Question -> Answer cleanly for the archive.
+                q_ys = [y for qs in (question_strokes or []) for _, y in qs] or [100]
+                q_min, q_max = min(q_ys), max(q_ys)
+                q_dy = 100 - int(round(q_min))
+                combined_strokes = []
+                for qs in (question_strokes or []):
+                    flat = []
+                    for x, y in qs:
+                        flat.extend([int(round(x)), int(round(y)) + q_dy])
+                    if flat:
+                        combined_strokes.append({"c": 0, "r": 2, "n": 0, "p": flat})
+
+                r_ys = [
+                    int(rs["p"][i])
+                    for rs in (reply_strokes or [])
+                    if rs.get("p")
+                    for i in range(1, len(rs["p"]), 2)
+                ]
+                r_min = min(r_ys) if r_ys else 100
+                r_dy = (int(round(q_max)) + q_dy + 56) - r_min
+                for rs in (reply_strokes or []):
+                    pts = list(rs.get("p") or [])
+                    shifted = [pts[i] + (r_dy if i % 2 == 1 else 0) for i in range(len(pts))]
+                    s_copy = dict(rs)
+                    s_copy["p"] = shifted
+                    combined_strokes.append(s_copy)
+                view_scroll = 0
+                effective_bottom = (max(r_ys) + r_dy) if r_ys else (int(round(q_max)) + q_dy)
+            else:
+                # Combine full page strokes (prior + new question + new reply)
+                combined_strokes = list(prior_page_strokes or [])
+                for qs in (question_strokes or []):
+                    flat = []
+                    for x, y in qs:
+                        flat.extend([int(round(x)), int(round(y))])
+                    if flat:
+                        combined_strokes.append({"c": 0, "r": 2, "n": 0, "p": flat})
+                for rs in (reply_strokes or []):
+                    combined_strokes.append(rs)
+
+                span = max(0, int(reply_bottom_y) - int(msg_top_y))
+                if int(reply_bottom_y) <= floor_y - 30:
+                    view_scroll = 0
+                elif span <= floor_y - 110:
+                    view_scroll = max(0, int(msg_top_y) - 60)
+                else:
+                    view_scroll = max(0, int(reply_bottom_y) - (floor_y - 60))
+                effective_bottom = int(reply_bottom_y)
+
+            page_label = "Fade" if is_fade else f"{page_index + 1}/{max(page_total, page_index + 1)}"
             viewport_png = ink.render_page_png(
                 combined_strokes,
                 page_w=page_w,
@@ -139,6 +173,8 @@ class BacklogStore:
                 bar_h=bar_h,
                 page_label=page_label,
                 exchanges_count=seq,
+                ruled=not is_fade,
+                mode="fade" if is_fade else "scroll",
             )
 
             q_rel = os.path.join(rel_dir, "question-ink.png")
@@ -147,7 +183,7 @@ class BacklogStore:
             _write_private(os.path.join(self.root, q_rel), question_png)
             _write_private(os.path.join(self.root, shot_rel), viewport_png)
 
-            max_y = max([int(reply_bottom_y)] + [
+            max_y = max([effective_bottom] + [
                 int(s["p"][i])
                 for s in combined_strokes
                 if s.get("p") and not isinstance(s["p"][0], (list, tuple))
@@ -162,6 +198,8 @@ class BacklogStore:
                     page_h=full_h,
                     scroll_y=0,
                     bar_h=0,
+                    ruled=not is_fade,
+                    mode="fade" if is_fade else "scroll",
                 )
                 full_rel = os.path.join(rel_dir, "page-full.png")
                 _write_private(os.path.join(self.root, full_rel), full_png)
@@ -169,6 +207,7 @@ class BacklogStore:
             row = {
                 "id": entry_id,
                 "seq": seq,
+                "mode": "fade" if is_fade else "scroll",
                 "timestamp": ts_iso,
                 "time_short": ts_short,
                 "date": day,

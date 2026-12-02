@@ -1,23 +1,19 @@
-//! Diary: a ruled notebook that writes back — powered by the orchestrator.
+//! Diary: dual-mode e-ink notebook & enchanted fade slate — powered by the orchestrator.
 //!
-//! Write anywhere on the ruled page with the pen and pause. Your new strokes
-//! (plus page context for full-page backlog screenshots) go to `diaryd.py` on
-//! the Mac over `tailscale nc`. The orchestrator answers with calligraphy pen
-//! strokes (and optional colour SVG sketches) that write themselves underneath
-//! your question and stay permanently on the page.
+//! Two modes, toggled anytime from the `Mode` button in the bottom bar:
+//! 1. `Scroll` mode: persistent multi-page ruled notebook (`pages.json`). Your
+//!    questions and the AI's quill answers stay on ruled pages forever, with
+//!    finger-drag scrolling, `< 1/N >/+` page controls, and two-tap `Wipe`.
+//! 2. `Fade` mode: clean unruled slate with disappear-and-write-over flow:
+//!    - Write your question and pause: your handwriting dissolves into the paper,
+//!      and the AI's calligraphy answer writes itself at the top and stays up.
+//!    - To ask the next question, either tap `Clear` (single-tap dissolve) OR
+//!      simply start writing underneath the AI's answer — when you pause, both
+//!      dissolve and the new answer writes itself cleanly at the top.
 //!
-//! Navigation on the 954 x 1696 Paper Pro Move screen:
-//! - Persistent multi-page ruled notebook (`/home/root/.local/share/diary/pages.json`):
-//!   ink never disappears on its own.
-//! - Finger-drag vertical scrolling on any long page, with a right-edge scroll
-//!   position thumb and left-margin `#N / HH:MM` exchange stamps.
-//! - Bottom bar (`Q&A N`, `<`, `1/1`, `>`, `+Page`, `Wipe`):
-//!   - `Q&A` opens a collapsible Side Dashboard listing all past Question &
-//!     Answer pairs across every page (newest first). Tap any card with pen or
-//!     finger to jump straight to that page and scroll offset.
-//!   - `<` / `>` step between pages; tapping `1/N` toggles top vs. latest ink;
-//!     `+Page` starts a fresh page; `Wipe` (`Sure?`) clears only the current
-//!     tablet page while keeping the Mac screenshot backlog intact.
+//! Both modes share the `Q&A (N)` Side Dashboard (`580px` slide-over drawer)
+//! listing every past Question & Answer pair, and every turn in both modes is
+//! archived with full-page PNG screenshots on the Mac.
 
 mod font;
 mod qtfb;
@@ -42,6 +38,7 @@ const HOST_PATH: &str = "/home/root/.config/diary/host";
 const FONT: &[u8] = include_bytes!("../fonts/spleen-16x32.psfu");
 const FONT_BIG: &[u8] = include_bytes!("../fonts/spleen-32x64.psfu");
 const PAGES_PATH: &str = "/home/root/.local/share/diary/pages.json";
+const MAX_SAVED_FADE_STROKES: usize = 30;
 
 const WHITE: u16 = 0xffff;
 const BLACK: u16 = 0x0000;
@@ -59,13 +56,19 @@ const PEN_R: i32 = 2;
 const BAR_H: i32 = 88;
 const FLOOR_Y: i32 = PH - BAR_H;
 
-/// Bottom bar button x-ranges across 0..954:
-const INDEX_BTN: (i32, i32) = (0, 236);
-const PREV_BTN: (i32, i32) = (236, 332);
-const PAGE_BTN: (i32, i32) = (332, 488);
-const NEXT_BTN: (i32, i32) = (488, 584);
-const NEW_BTN: (i32, i32) = (584, 756);
-const WIPE_BTN: (i32, i32) = (756, PW);
+/// Shared left buttons in both modes (0..214 = Q&A sidebar, 214..374 = Mode switch):
+const INDEX_BTN: (i32, i32) = (0, 214);
+const MODE_BTN: (i32, i32) = (214, 374);
+
+/// Scroll-mode bar buttons across 374..954:
+const S_PREV_BTN: (i32, i32) = (374, 464);
+const S_PAGE_BTN: (i32, i32) = (464, 608);
+const S_NEXT_BTN: (i32, i32) = (608, 708);
+const S_WIPE_BTN: (i32, i32) = (708, PW);
+
+/// Fade-mode bar buttons across 374..954:
+const F_HINT_AREA: (i32, i32) = (374, 724);
+const F_CLEAR_BTN: (i32, i32) = (724, PW);
 
 /// Side Dashboard ("Q&A History Drawer") geometry:
 const DRAWER_W: i32 = 580;
@@ -128,14 +131,22 @@ impl Tip {
     }
 }
 
-fn touch(fb: &mut [u8], x: i32, y: i32, t: Tip, d: &mut Dirty) {
+/// Draws one dab of ink; `keep < 256` leaves deterministic blotchy gaps for `dissolve`.
+fn touch_keep(fb: &mut [u8], x: i32, y: i32, t: Tip, keep: i32, salt: i32, d: &mut Dirty) {
     let reach = t.r.max(t.nib) + 1;
     if y + reach < 0 || y - reach >= FLOOR_Y {
         return;
     }
     let mut ink = |px: i32, py: i32| {
         if py >= 0 && py < FLOOR_Y {
-            put(fb, px, py, t.color);
+            if keep >= 256 {
+                put(fb, px, py, t.color);
+            } else {
+                let hash = ((px / 3) * 7919 + (py / 3) * 104729 + (px / 3) * (py / 3) * 31 + salt * 977) & 0xff;
+                if hash < keep {
+                    put(fb, px, py, t.color);
+                }
+            }
         }
     };
     if t.nib > 0 {
@@ -157,11 +168,19 @@ fn touch(fb: &mut [u8], x: i32, y: i32, t: Tip, d: &mut Dirty) {
     d.add(x, y.min(FLOOR_Y - 1 - reach), reach);
 }
 
-fn draw_line(fb: &mut [u8], a: (i32, i32), b: (i32, i32), t: Tip, d: &mut Dirty) {
+fn touch(fb: &mut [u8], x: i32, y: i32, t: Tip, d: &mut Dirty) {
+    touch_keep(fb, x, y, t, 256, 0, d);
+}
+
+fn draw_line_keep(fb: &mut [u8], a: (i32, i32), b: (i32, i32), t: Tip, keep: i32, salt: i32, d: &mut Dirty) {
     let n = (b.0 - a.0).abs().max((b.1 - a.1).abs()).max(1);
     for k in 0..=n {
-        touch(fb, a.0 + (b.0 - a.0) * k / n, a.1 + (b.1 - a.1) * k / n, t, d);
+        touch_keep(fb, a.0 + (b.0 - a.0) * k / n, a.1 + (b.1 - a.1) * k / n, t, keep, salt, d);
     }
+}
+
+fn draw_line(fb: &mut [u8], a: (i32, i32), b: (i32, i32), t: Tip, d: &mut Dirty) {
+    draw_line_keep(fb, a, b, t, 256, 0, d);
 }
 
 fn dot(fb: &mut [u8], x: i32, y: i32, r: i32, c: u16, d: &mut Dirty) {
@@ -263,8 +282,12 @@ fn wrap_lines(s: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
     out
 }
 
-/// Paints clean ruled paper over a screen rectangle (above the bottom bar).
-fn paper(fb: &mut [u8], scroll: i32, x: i32, y: i32, w: i32, h: i32) {
+/// Paints paper over a screen rectangle (ruled in Scroll mode, bare white in Fade mode).
+fn paper(fb: &mut [u8], scroll: i32, ruled: bool, x: i32, y: i32, w: i32, h: i32) {
+    if !ruled {
+        fill(fb, x, y, w, h.min(FLOOR_Y - y.max(0)), WHITE);
+        return;
+    }
     for yy in y.max(0)..(y + h).min(FLOOR_Y) {
         let py = yy + scroll;
         let rule = py >= RULE0 && (py - RULE0) % RULE_GAP < 2;
@@ -281,14 +304,50 @@ fn paper(fb: &mut [u8], scroll: i32, x: i32, y: i32, w: i32, h: i32) {
     }
 }
 
-fn status(client: &mut QtfbClient, f: &Psf2Font, s: &str) {
+fn status(client: &mut QtfbClient, f: &Psf2Font, ruled: bool, scroll: i32, s: &str) {
     let y = FLOOR_Y - 48;
     let fb = client.framebuffer();
-    paper(fb, 0, 0, y, PW, f.height as i32 + 4);
+    paper(fb, scroll, ruled, 0, y, PW, f.height as i32 + 4);
     if !s.is_empty() {
         text(fb, f, (PW - text_width(f, s)).max(16) / 2, y, s, DARK_SLATE);
     }
     let _ = client.update_partial(0, y, PW, f.height as i32 + 4);
+}
+
+/// Ink soaking into bare paper in Fade mode: strokes break up into thinning blotches.
+fn dissolve(client: &mut QtfbClient, strokes: &[Stroke], scroll: i32, ruled: bool, passes: i32) {
+    let mut area = Dirty::new();
+    for s in strokes {
+        for p in &s.pts {
+            let sy = p.1 - scroll;
+            if sy >= -16 && sy < FLOOR_Y + 16 {
+                area.add(p.0, sy.clamp(0, FLOOR_Y - 1), s.r.max(s.nib) + 3);
+            }
+        }
+    }
+    if area.x1 < area.x0 {
+        return;
+    }
+    let (x, y, w, h) = (area.x0, area.y0, area.x1 - area.x0 + 1, area.y1 - area.y0 + 1);
+    for pass in 1..=passes {
+        let fb = client.framebuffer();
+        paper(fb, scroll, ruled, x, y, w, h);
+        if pass < passes {
+            let keep = 256 - 256 * pass / passes;
+            let mut d = Dirty::new();
+            for s in strokes {
+                let tip = if pass * 2 > passes { s.tip().thin() } else { s.tip() };
+                if s.pts.len() == 1 {
+                    touch_keep(fb, s.pts[0].0, s.pts[0].1 - scroll, tip, keep, pass, &mut d);
+                }
+                for seg in s.pts.windows(2) {
+                    draw_line_keep(fb, (seg[0].0, seg[0].1 - scroll), (seg[1].0, seg[1].1 - scroll), tip, keep, pass, &mut d);
+                }
+            }
+        }
+        let _ = client.update_partial(x, y, w, h);
+        std::thread::sleep(Duration::from_millis(115));
+    }
 }
 
 fn fade_wipe(client: &mut QtfbClient) {
@@ -304,7 +363,7 @@ fn fade_wipe(client: &mut QtfbClient) {
             }
         }
         let _ = client.update_all();
-        std::thread::sleep(Duration::from_millis(160));
+        std::thread::sleep(Duration::from_millis(140));
     }
 }
 
@@ -449,6 +508,18 @@ impl Stroke {
     fn tip(&self) -> Tip {
         Tip { r: self.r, nib: self.nib, color: self.color }
     }
+    fn from_saved_json(s: &serde_json::Value) -> Stroke {
+        let flat: Vec<i32> = s["p"]
+            .as_array()
+            .map(|a| a.iter().map(|x| x.as_i64().unwrap_or(0) as i32).collect())
+            .unwrap_or_default();
+        Stroke {
+            color: s["c"].as_u64().unwrap_or(0) as u16,
+            r: s["r"].as_i64().unwrap_or(2) as i32,
+            nib: s["n"].as_i64().unwrap_or(0) as i32,
+            pts: flat.chunks_exact(2).map(|p| (p[0], p[1])).collect(),
+        }
+    }
     fn to_json(&self) -> serde_json::Value {
         let flat: Vec<i32> = self.pts.iter().flat_map(|p| [p.0, p.1]).collect();
         serde_json::json!({ "c": self.color, "r": self.r, "n": self.nib, "p": flat })
@@ -498,6 +569,37 @@ impl Exchange {
     }
 }
 
+#[derive(Clone, Default)]
+struct FadeExchange {
+    meta: Exchange,
+    answer_strokes: Vec<Stroke>,
+}
+
+impl FadeExchange {
+    fn from_json(v: &serde_json::Value) -> FadeExchange {
+        let answer_strokes = v["answer_strokes"]
+            .as_array()
+            .map(|a| a.iter().map(Stroke::from_saved_json).collect())
+            .unwrap_or_default();
+        FadeExchange {
+            meta: Exchange::from_json(&v["meta"]),
+            answer_strokes,
+        }
+    }
+
+    fn to_json(&self, keep_strokes: bool) -> serde_json::Value {
+        let strokes: Vec<serde_json::Value> = if keep_strokes {
+            self.answer_strokes.iter().map(|s| s.to_json()).collect()
+        } else {
+            Vec::new()
+        };
+        serde_json::json!({
+            "meta": self.meta.to_json(),
+            "answer_strokes": strokes,
+        })
+    }
+}
+
 #[derive(Default)]
 struct Page {
     scroll: i32,
@@ -517,24 +619,47 @@ impl Page {
 }
 
 #[derive(Clone)]
+enum NavTarget {
+    ScrollPage { page_idx: usize, top_y: i32 },
+    FadeEntry { fade_idx: usize },
+}
+
+#[derive(Clone)]
 struct NavItem {
-    page_idx: usize,
+    target: NavTarget,
     seq: i32,
+    badge_loc: String,
     ts: String,
     title: String,
     q_text: String,
     a_text: String,
-    top_y: i32,
 }
 
 struct Book {
     pages: Vec<Page>,
     cur: usize,
+    fade_mode: bool,
+    fade_exchanges: Vec<FadeExchange>,
+    /// Current AI answer strokes visible on the Fade slate.
+    fade_slate: Vec<Stroke>,
+    fade_scroll: i32,
+    fade_caption: String,
+    /// Ephemeral user strokes currently being written in Fade mode (dissolved on send/clear).
+    user_fade_ink: Vec<Stroke>,
 }
 
 impl Book {
     fn load() -> Book {
-        let mut book = Book { pages: Vec::new(), cur: 0 };
+        let mut book = Book {
+            pages: Vec::new(),
+            cur: 0,
+            fade_mode: false,
+            fade_exchanges: Vec::new(),
+            fade_slate: Vec::new(),
+            fade_scroll: 0,
+            fade_caption: String::new(),
+            user_fade_ink: Vec::new(),
+        };
         let v: serde_json::Value = std::fs::read(PAGES_PATH)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -542,23 +667,11 @@ impl Book {
         for p in v["pages"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
             let mut page = Page {
                 scroll: p["scroll"].as_i64().unwrap_or(0) as i32,
-                strokes: Vec::new(),
-                exchanges: Vec::new(),
+                strokes: p["strokes"].as_array().map(|a| a.iter().map(Stroke::from_saved_json).collect()).unwrap_or_default(),
+                exchanges: p["exchanges"].as_array().map(|a| a.iter().map(Exchange::from_json).collect()).unwrap_or_default(),
             };
-            for s in p["strokes"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
-                let flat: Vec<i32> = s["p"]
-                    .as_array()
-                    .map(|a| a.iter().map(|x| x.as_i64().unwrap_or(0) as i32).collect())
-                    .unwrap_or_default();
-                page.strokes.push(Stroke {
-                    color: s["c"].as_u64().unwrap_or(0) as u16,
-                    r: s["r"].as_i64().unwrap_or(2) as i32,
-                    nib: s["n"].as_i64().unwrap_or(0) as i32,
-                    pts: flat.chunks_exact(2).map(|p| (p[0], p[1])).collect(),
-                });
-            }
-            for ex in p["exchanges"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
-                page.exchanges.push(Exchange::from_json(ex));
+            if page.scroll < 0 {
+                page.scroll = 0;
             }
             book.pages.push(page);
         }
@@ -566,6 +679,17 @@ impl Book {
             book.pages.push(Page::default());
         }
         book.cur = (v["current"].as_u64().unwrap_or(0) as usize).min(book.pages.len() - 1);
+        book.fade_mode = v["fade_mode"].as_bool().unwrap_or(false);
+        book.fade_exchanges = v["fade_exchanges"]
+            .as_array()
+            .map(|a| a.iter().map(FadeExchange::from_json).collect())
+            .unwrap_or_default();
+        book.fade_slate = v["fade_slate"]
+            .as_array()
+            .map(|a| a.iter().map(Stroke::from_saved_json).collect())
+            .unwrap_or_default();
+        book.fade_scroll = v["fade_scroll"].as_i64().unwrap_or(0).max(0) as i32;
+        book.fade_caption = v["fade_caption"].as_str().unwrap_or("").to_string();
         book
     }
 
@@ -579,7 +703,25 @@ impl Book {
                 serde_json::json!({ "scroll": p.scroll, "strokes": strokes, "exchanges": exchanges })
             })
             .collect();
-        let doc = serde_json::json!({ "current": self.cur, "vanish": false, "pages": pages }).to_string();
+        let keep_from = self.fade_exchanges.len().saturating_sub(MAX_SAVED_FADE_STROKES);
+        let fade_ex: Vec<serde_json::Value> = self
+            .fade_exchanges
+            .iter()
+            .enumerate()
+            .map(|(i, fe)| fe.to_json(i >= keep_from))
+            .collect();
+        let fade_slate: Vec<serde_json::Value> = self.fade_slate.iter().map(|s| s.to_json()).collect();
+        let doc = serde_json::json!({
+            "current": self.cur,
+            "vanish": false,
+            "fade_mode": self.fade_mode,
+            "pages": pages,
+            "fade_exchanges": fade_ex,
+            "fade_slate": fade_slate,
+            "fade_scroll": self.fade_scroll,
+            "fade_caption": self.fade_caption,
+        })
+        .to_string();
         let tmp = format!("{PAGES_PATH}.tmp");
         if let Some(dir) = std::path::Path::new(PAGES_PATH).parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -594,51 +736,73 @@ impl Book {
     }
 
     fn scroll(&self) -> i32 {
-        self.pages[self.cur].scroll
+        if self.fade_mode { self.fade_scroll } else { self.pages[self.cur].scroll }
     }
 
-    fn strokes(&self) -> &Vec<Stroke> {
-        &self.pages[self.cur].strokes
+    fn set_scroll(&mut self, s: i32) {
+        if self.fade_mode {
+            self.fade_scroll = s.max(0);
+        } else {
+            self.pages[self.cur].scroll = s.max(0);
+        }
     }
 
-    fn strokes_mut(&mut self) -> &mut Vec<Stroke> {
-        &mut self.pages[self.cur].strokes
+    fn max_scroll(&self) -> i32 {
+        if self.fade_mode {
+            let b1 = self.fade_slate.iter().flat_map(|s| s.pts.iter().map(|p| p.1)).max().unwrap_or(0);
+            let b2 = self.user_fade_ink.iter().flat_map(|s| s.pts.iter().map(|p| p.1)).max().unwrap_or(0);
+            (b1.max(b2) - PH / 3).max(0)
+        } else {
+            self.pages[self.cur].max_scroll()
+        }
     }
 
-    /// Collect all past Q&A pairs across all pages, newest first, for the Side Dashboard.
+    /// Collect all past Q&A pairs across BOTH Scroll pages and Fade mode, newest first.
     fn nav_items(&self) -> Vec<NavItem> {
         let mut items = Vec::new();
         for (pi, p) in self.pages.iter().enumerate() {
             if p.exchanges.is_empty() && !p.strokes.is_empty() {
                 items.push(NavItem {
-                    page_idx: pi,
+                    target: NavTarget::ScrollPage { page_idx: pi, top_y: 0 },
                     seq: 0,
+                    badge_loc: format!("P{}", pi + 1),
                     ts: String::new(),
                     title: format!("Page {} ink", pi + 1),
                     q_text: "(Saved handwritten strokes)".to_string(),
                     a_text: "Tap to view this page.".to_string(),
-                    top_y: 0,
                 });
             } else {
                 for ex in &p.exchanges {
                     items.push(NavItem {
-                        page_idx: pi,
+                        target: NavTarget::ScrollPage { page_idx: pi, top_y: ex.top_y },
                         seq: ex.seq,
+                        badge_loc: format!("P{}", pi + 1),
                         ts: ex.ts.clone(),
                         title: ex.title.clone(),
                         q_text: ex.q_text.clone(),
                         a_text: ex.a_text.clone(),
-                        top_y: ex.top_y,
                     });
                 }
             }
         }
-        items.reverse();
+        for (fi, fe) in self.fade_exchanges.iter().enumerate() {
+            let ex = &fe.meta;
+            items.push(NavItem {
+                target: NavTarget::FadeEntry { fade_idx: fi },
+                seq: ex.seq,
+                badge_loc: "Fade".to_string(),
+                ts: ex.ts.clone(),
+                title: ex.title.clone(),
+                q_text: ex.q_text.clone(),
+                a_text: ex.a_text.clone(),
+            });
+        }
+        items.sort_by(|a, b| b.seq.cmp(&a.seq));
         items
     }
 
     fn total_exchanges(&self) -> usize {
-        self.pages.iter().map(|p| p.exchanges.len()).sum()
+        self.pages.iter().map(|p| p.exchanges.len()).sum::<usize>() + self.fade_exchanges.len()
     }
 }
 
@@ -673,8 +837,14 @@ fn draw_margin_stamps(fb: &mut [u8], page: &Page, small: &Psf2Font) {
     }
 }
 
-fn draw_page_scrollbar(fb: &mut [u8], page: &Page) {
-    let max_s = page.max_scroll();
+fn draw_fade_caption(fb: &mut [u8], book: &Book, small: &Psf2Font) {
+    if !book.fade_caption.is_empty() && book.fade_scroll < 48 {
+        let y = 24 - book.fade_scroll;
+        text_clipped(fb, small, 72, y, PW - 40, 0, FLOOR_Y, &book.fade_caption, GRAY);
+    }
+}
+
+fn draw_scrollbar(fb: &mut [u8], scroll: i32, max_s: i32) {
     if max_s <= 0 {
         return;
     }
@@ -682,7 +852,7 @@ fn draw_page_scrollbar(fb: &mut [u8], page: &Page) {
     let track_h = FLOOR_Y - 32;
     fill(fb, PW - 7, track_y0, 3, track_h, LIGHT_GRAY);
     let thumb_h = (track_h * FLOOR_Y / (FLOOR_Y + max_s)).clamp(48, track_h);
-    let thumb_y = track_y0 + ((track_h - thumb_h) as i64 * page.scroll.clamp(0, max_s) as i64 / max_s as i64) as i32;
+    let thumb_y = track_y0 + ((track_h - thumb_h) as i64 * scroll.clamp(0, max_s) as i64 / max_s as i64) as i32;
     fill(fb, PW - 9, thumb_y, 6, thumb_h, DARK_SLATE);
 }
 
@@ -690,55 +860,82 @@ fn draw_bar(fb: &mut [u8], book: &Book, drawer_open: bool, armed: bool, small: &
     fill(fb, 0, FLOOR_Y, PW, BAR_H, WHITE);
     fill(fb, 0, FLOOR_Y, PW, 3, BLACK);
 
-    // Subtle button dividers
-    for &(x0, _) in &[PREV_BTN, PAGE_BTN, NEXT_BTN, NEW_BTN, WIPE_BTN] {
-        fill(fb, x0, FLOOR_Y + 14, 2, BAR_H - 28, RULE_C);
-    }
-
     let y_big = FLOOR_Y + 3 + (BAR_H - 3 - big.height as i32) / 2;
     let y_small = FLOOR_Y + 3 + (BAR_H - 3 - small.height as i32) / 2;
     let centre_big = |fb: &mut [u8], (x0, x1): (i32, i32), s: &str, c: u16| {
         text(fb, big, (x0 + x1 - text_width(big, s)) / 2, y_big, s, c);
     };
 
-    // 1. Q&A Side Dashboard button
+    // 1. Q&A Side Dashboard button (shared across both modes)
     let count = book.total_exchanges();
     if drawer_open {
-        fill(fb, INDEX_BTN.0 + 12, FLOOR_Y + 10, INDEX_BTN.1 - INDEX_BTN.0 - 24, BAR_H - 18, BLACK);
-        let lbl = "Close";
-        text(fb, big, (INDEX_BTN.0 + INDEX_BTN.1 - text_width(big, lbl)) / 2, y_big, lbl, WHITE);
+        fill(fb, INDEX_BTN.0 + 10, FLOOR_Y + 10, INDEX_BTN.1 - INDEX_BTN.0 - 20, BAR_H - 18, BLACK);
+        centre_big(fb, INDEX_BTN, "Close", WHITE);
     } else {
         let main_lbl = "Q&A";
         let badge = format!("({})", count);
-        let total_w = text_width(big, main_lbl) + 8 + text_width(small, &badge);
-        let sx = (INDEX_BTN.0 + INDEX_BTN.1 - total_w) / 2;
+        let total_w = text_width(big, main_lbl) + 6 + text_width(small, &badge);
+        let sx = (INDEX_BTN.0 + INDEX_BTN.1 - total_w).max(16) / 2;
         text(fb, big, sx, y_big, main_lbl, BLACK);
-        text(fb, small, sx + text_width(big, main_lbl) + 8, y_small, &badge, DARK_SLATE);
+        text(fb, small, sx + text_width(big, main_lbl) + 6, y_small, &badge, DARK_SLATE);
     }
 
-    // 2. Prev / Page / Next
-    centre_big(fb, PREV_BTN, "<", if book.cur > 0 { BLACK } else { LIGHT_GRAY });
-    let pg = format!("{}/{}", book.cur + 1, book.pages.len());
-    if pg.len() <= 4 {
-        centre_big(fb, PAGE_BTN, &pg, BLACK);
+    // 2. Mode toggle button (Scroll <-> Fade)
+    fill(fb, MODE_BTN.0, FLOOR_Y + 14, 2, BAR_H - 28, RULE_C);
+    if book.fade_mode {
+        fill(fb, MODE_BTN.0 + 12, FLOOR_Y + 10, MODE_BTN.1 - MODE_BTN.0 - 24, BAR_H - 18, BLACK);
+        let t1 = "MODE";
+        let t2 = "Fade";
+        text(fb, small, (MODE_BTN.0 + MODE_BTN.1 - text_width(small, t1)) / 2, FLOOR_Y + 13, t1, LIGHT_GRAY);
+        text(fb, small, (MODE_BTN.0 + MODE_BTN.1 - text_width(small, t2)) / 2, FLOOR_Y + 45, t2, WHITE);
     } else {
-        text(fb, small, (PAGE_BTN.0 + PAGE_BTN.1 - text_width(small, &pg)) / 2, y_small, &pg, BLACK);
+        fill(fb, MODE_BTN.0 + 12, FLOOR_Y + 10, MODE_BTN.1 - MODE_BTN.0 - 24, BAR_H - 18, SOFT_BG);
+        let t1 = "MODE";
+        let t2 = "Scroll";
+        text(fb, small, (MODE_BTN.0 + MODE_BTN.1 - text_width(small, t1)) / 2, FLOOR_Y + 13, t1, GRAY);
+        text(fb, small, (MODE_BTN.0 + MODE_BTN.1 - text_width(small, t2)) / 2, FLOOR_Y + 45, t2, BLACK);
     }
-    centre_big(fb, NEXT_BTN, ">", if book.cur + 1 < book.pages.len() { BLACK } else { LIGHT_GRAY });
 
-    // 3. +Page dedicated button
-    let plus_w = text_width(big, "+") + 6 + text_width(small, "Page");
-    let px = (NEW_BTN.0 + NEW_BTN.1 - plus_w) / 2;
-    text(fb, big, px, y_big, "+", BLACK);
-    text(fb, small, px + text_width(big, "+") + 6, y_small, "Page", BLACK);
+    if book.fade_mode {
+        // Fade mode right side: calm hint + single-tap Clear button
+        fill(fb, MODE_BTN.1, FLOOR_Y + 14, 2, BAR_H - 28, RULE_C);
+        fill(fb, F_CLEAR_BTN.0, FLOOR_Y + 14, 2, BAR_H - 28, RULE_C);
 
-    // 4. Wipe / Sure?
-    let wipe_lbl = if armed { "Sure?" } else { "Wipe" };
-    centre_big(fb, WIPE_BTN, wipe_lbl, BLACK);
+        let hint = if !book.fade_slate.is_empty() {
+            "Write below or Clear"
+        } else {
+            "Write anywhere"
+        };
+        let hx = (F_HINT_AREA.0 + F_HINT_AREA.1 - text_width(small, hint)) / 2;
+        text(fb, small, hx, y_small, hint, GRAY);
+
+        let has_ink = !book.fade_slate.is_empty() || !book.user_fade_ink.is_empty();
+        centre_big(fb, F_CLEAR_BTN, "Clear", if has_ink { BLACK } else { LIGHT_GRAY });
+    } else {
+        // Scroll mode right side: < | 1/N | >/+ | Wipe
+        for &(x0, _) in &[S_PREV_BTN, S_PAGE_BTN, S_NEXT_BTN, S_WIPE_BTN] {
+            fill(fb, x0, FLOOR_Y + 14, 2, BAR_H - 28, RULE_C);
+        }
+        centre_big(fb, S_PREV_BTN, "<", if book.cur > 0 { BLACK } else { LIGHT_GRAY });
+
+        let pg = format!("{}/{}", book.cur + 1, book.pages.len());
+        if pg.len() <= 4 {
+            centre_big(fb, S_PAGE_BTN, &pg, BLACK);
+        } else {
+            text(fb, small, (S_PAGE_BTN.0 + S_PAGE_BTN.1 - text_width(small, &pg)) / 2, y_small, &pg, BLACK);
+        }
+
+        let is_last = book.cur + 1 >= book.pages.len();
+        let next_lbl = if !is_last { ">" } else { "+" };
+        let next_col = if !is_last || !book.pages[book.cur].strokes.is_empty() { BLACK } else { LIGHT_GRAY };
+        centre_big(fb, S_NEXT_BTN, next_lbl, next_col);
+
+        let wipe_lbl = if armed { "Sure?" } else { "Wipe" };
+        centre_big(fb, S_WIPE_BTN, wipe_lbl, BLACK);
+    }
 }
 
 fn draw_drawer(fb: &mut [u8], book: &Book, items: &[NavItem], drawer_scroll: i32, small: &Psf2Font, big: &Psf2Font) {
-    // Panel background + crisp border + subtle e-ink stipple drop shadow on the page
     fill(fb, 0, 0, DRAWER_W, FLOOR_Y, WHITE);
     fill(fb, DRAWER_W - 3, 0, 3, FLOOR_Y, BLACK);
     for yy in 0..FLOOR_Y {
@@ -749,7 +946,6 @@ fn draw_drawer(fb: &mut [u8], book: &Book, items: &[NavItem], drawer_scroll: i32
         }
     }
 
-    // Header
     fill(fb, 0, 0, DRAWER_W - 3, DRAWER_HDR_H, SOFT_BG);
     fill(fb, 0, DRAWER_HDR_H - 2, DRAWER_W - 3, 2, BLACK);
     text(fb, big, 20, 14, "History", BLACK);
@@ -761,12 +957,9 @@ fn draw_drawer(fb: &mut [u8], book: &Book, items: &[NavItem], drawer_scroll: i32
     let list_h = FLOOR_Y - list_y0;
 
     if items.is_empty() {
-        let msg1 = "No exchanges yet.";
-        let msg2 = "Write anywhere on the page";
-        let msg3 = "and pause for an answer.";
-        text(fb, small, 36, list_y0 + 80, msg1, BLACK);
-        text(fb, small, 36, list_y0 + 130, msg2, DARK_SLATE);
-        text(fb, small, 36, list_y0 + 168, msg3, DARK_SLATE);
+        text(fb, small, 36, list_y0 + 80, "No exchanges yet.", BLACK);
+        text(fb, small, 36, list_y0 + 130, "Write anywhere on the page", DARK_SLATE);
+        text(fb, small, 36, list_y0 + 168, "and pause for an answer.", DARK_SLATE);
         return;
     }
 
@@ -776,7 +969,10 @@ fn draw_drawer(fb: &mut [u8], book: &Book, items: &[NavItem], drawer_scroll: i32
         if cy + CARD_H <= list_y0 || cy >= FLOOR_Y {
             continue;
         }
-        let is_here = item.page_idx == book.cur && (item.top_y - cur_scroll).abs() < 520;
+        let is_here = match item.target {
+            NavTarget::ScrollPage { page_idx, top_y } => !book.fade_mode && page_idx == book.cur && (top_y - cur_scroll).abs() < 520,
+            NavTarget::FadeEntry { fade_idx } => book.fade_mode && fade_idx + 1 == book.fade_exchanges.len() && book.fade_caption.is_empty() && !book.fade_slate.is_empty(),
+        };
         if is_here {
             let bg_y0 = cy.max(list_y0);
             let bg_y1 = (cy + CARD_H - 2).min(FLOOR_Y);
@@ -786,44 +982,29 @@ fn draw_drawer(fb: &mut [u8], book: &Book, items: &[NavItem], drawer_scroll: i32
             }
         }
 
-        // Row 1: #seq · P1 · HH:MM + Title
         let badge = match (item.seq > 0, item.ts.is_empty()) {
-            (true, false) => format!("#{} P{} {}  ", item.seq, item.page_idx + 1, item.ts),
-            (true, true) => format!("#{} P{}  ", item.seq, item.page_idx + 1),
-            _ => format!("P{}  ", item.page_idx + 1),
+            (true, false) => format!("#{} {} {}  ", item.seq, item.badge_loc, item.ts),
+            (true, true) => format!("#{} {}  ", item.seq, item.badge_loc),
+            _ => format!("{}  ", item.badge_loc),
         };
         text_clipped(fb, small, 18, cy + 12, DRAWER_W - 16, list_y0, FLOOR_Y, &badge, DARK_SLATE);
         let title_x = 18 + text_width(small, &badge);
         text_clipped(fb, small, title_x, cy + 12, DRAWER_W - 16, list_y0, FLOOR_Y, &item.title, BLACK);
 
-        // Row 2: Q: ...
         let q_line = wrap_lines(&format!("Q: {}", if item.q_text.is_empty() { "(handwriting)" } else { &item.q_text }), 33, 1);
         text_clipped(fb, small, 18, cy + 52, DRAWER_W - 16, list_y0, FLOOR_Y, &q_line[0], BLACK);
 
-        // Row 3 & 4: A: ...
         let a_lines = wrap_lines(&format!("A: {}", &item.a_text), 33, 2);
         for (li, al) in a_lines.iter().enumerate() {
-            text_clipped(
-                fb,
-                small,
-                18,
-                cy + 92 + (li as i32) * 36,
-                DRAWER_W - 16,
-                list_y0,
-                FLOOR_Y,
-                al,
-                DARK_SLATE,
-            );
+            text_clipped(fb, small, 18, cy + 92 + (li as i32) * 36, DRAWER_W - 16, list_y0, FLOOR_Y, al, DARK_SLATE);
         }
 
-        // Card divider
         let div_y = cy + CARD_H - 2;
         if div_y >= list_y0 && div_y < FLOOR_Y {
             fill(fb, 16, div_y, DRAWER_W - 36, 1, RULE_C);
         }
     }
 
-    // Drawer scrollbar if content overflows
     let content_h = (items.len() as i32) * CARD_H;
     let max_ds = (content_h - list_h).max(0);
     if max_ds > 0 {
@@ -845,16 +1026,28 @@ fn render(
 ) {
     let fb = client.framebuffer();
     let scroll = book.scroll();
-    paper(fb, scroll, 0, 0, PW, FLOOR_Y);
-    draw_margin_stamps(fb, &book.pages[book.cur], small);
+    let ruled = !book.fade_mode;
+    paper(fb, scroll, ruled, 0, 0, PW, FLOOR_Y);
+
     let mut d = Dirty::new();
-    for s in book.strokes() {
-        draw_stroke(fb, s, usize::MAX, scroll, &mut d);
+    if book.fade_mode {
+        draw_fade_caption(fb, book, small);
+        for s in &book.fade_slate {
+            draw_stroke(fb, s, usize::MAX, scroll, &mut d);
+        }
+        for s in &book.user_fade_ink {
+            draw_stroke(fb, s, usize::MAX, scroll, &mut d);
+        }
+    } else {
+        draw_margin_stamps(fb, &book.pages[book.cur], small);
+        for s in &book.pages[book.cur].strokes {
+            draw_stroke(fb, s, usize::MAX, scroll, &mut d);
+        }
     }
     if let Some(s) = hand.queue.front() {
         draw_stroke(fb, s, hand.next, scroll, &mut d);
     }
-    draw_page_scrollbar(fb, &book.pages[book.cur]);
+    draw_scrollbar(fb, scroll, book.max_scroll());
     if drawer_open {
         let items = book.nav_items();
         draw_drawer(fb, book, &items, drawer_scroll, small, big);
@@ -1037,29 +1230,47 @@ struct Finger {
 
 const DOTS_X: i32 = 130;
 
-fn erase_dots(client: &mut QtfbClient, y: i32, scroll: i32) {
+fn erase_dots(client: &mut QtfbClient, y: i32, scroll: i32, ruled: bool) {
     if y - 12 >= 0 && y + 12 < FLOOR_Y {
-        paper(client.framebuffer(), scroll, DOTS_X, y - 12, 180, 24);
+        paper(client.framebuffer(), scroll, ruled, DOTS_X, y - 12, 180, 24);
         let _ = client.update_partial(DOTS_X, y - 12, 180, 24);
     }
 }
 
 fn handle_drawer_tap(x: i32, y: i32, book: &mut Book, drawer_scroll: i32) -> bool {
     if x >= DRAWER_W {
-        // Tapping exposed page closes the drawer
         return true;
     }
     if y < DRAWER_HDR_H {
-        // Header close tap on the right (`x`)
         return x >= DRAWER_W - 110;
     }
     let items = book.nav_items();
     let idx = ((y - DRAWER_HDR_H + drawer_scroll) / CARD_H) as usize;
-    if let Some(target) = items.get(idx) {
-        book.cur = target.page_idx.min(book.pages.len().saturating_sub(1));
-        let max_s = book.pages[book.cur].max_scroll();
-        let want = (target.top_y - 56).max(0);
-        book.page().scroll = want.min(max_s.max(want));
+    if let Some(item) = items.get(idx) {
+        match item.target {
+            NavTarget::ScrollPage { page_idx, top_y } => {
+                book.fade_mode = false;
+                book.user_fade_ink.clear();
+                book.cur = page_idx.min(book.pages.len().saturating_sub(1));
+                let max_s = book.pages[book.cur].max_scroll();
+                let want = (top_y - 56).max(0);
+                book.page().scroll = want.min(max_s.max(want));
+            }
+            NavTarget::FadeEntry { fade_idx } => {
+                book.fade_mode = true;
+                book.user_fade_ink.clear();
+                book.fade_scroll = 0;
+                if let Some(fe) = book.fade_exchanges.get(fade_idx) {
+                    book.fade_slate = fe.answer_strokes.clone();
+                    let q_short: String = fe.meta.q_text.chars().take(42).collect();
+                    book.fade_caption = if q_short.is_empty() {
+                        format!("#{} {}", fe.meta.seq, fe.meta.title)
+                    } else {
+                        format!("#{} Q: {}", fe.meta.seq, q_short)
+                    };
+                }
+            }
+        }
         book.save();
         return true;
     }
@@ -1107,6 +1318,8 @@ fn main() -> io::Result<()> {
     let mut cur: Option<Vec<i32>> = None;
     let mut last_pen = Instant::now() - Duration::from_secs(10);
     let mut outbox: Option<String> = None;
+    let mut pending_fade_meta: Option<Exchange> = None;
+    let mut reply_for_fade = false;
     let mut waiting: Option<(Instant, i32)> = None;
     let mut dots = 0;
     let mut msg_top: i32 = 0;
@@ -1160,13 +1373,23 @@ fn main() -> io::Result<()> {
                 }
                 PenEv::Up => {
                     if let Some(s) = cur.take() {
-                        book.strokes_mut().push(Stroke {
+                        let stroke = Stroke {
                             color: BLACK,
                             r: PEN_R,
                             nib: 0,
                             pts: s.chunks_exact(2).map(|p| (p[0], p[1])).collect(),
-                        });
+                        };
+                        let was_first_fade_stroke = book.fade_mode && book.user_fade_ink.is_empty();
+                        if book.fade_mode {
+                            book.user_fade_ink.push(stroke);
+                        } else {
+                            book.page().strokes.push(stroke);
+                        }
                         pending.push(s);
+                        if was_first_fade_stroke {
+                            // Light up the Clear button as soon as ink touches a blank slate
+                            refresh_bar(&mut client, &book, drawer_open, false, &small, &big);
+                        }
                     }
                 }
             }
@@ -1210,9 +1433,9 @@ fn main() -> io::Result<()> {
                                 dirty = Dirty::new();
                             }
                         } else if !drawer_open {
-                            let to = (f.start_scroll - dy).clamp(0, book.pages[book.cur].max_scroll().max(f.start_scroll));
+                            let to = (f.start_scroll - dy).clamp(0, book.max_scroll().max(f.start_scroll));
                             if to != scroll {
-                                book.page().scroll = to;
+                                book.set_scroll(to);
                                 render(&mut client, &book, &hand, drawer_open, drawer_scroll, armed.is_some(), &small, &big);
                                 dirty = Dirty::new();
                             }
@@ -1250,8 +1473,33 @@ fn main() -> io::Result<()> {
                 render(&mut client, &book, &hand, drawer_open, drawer_scroll, false, &small, &big);
                 dirty = Dirty::new();
             } else if busy {
-                // Keep page state stable while waiting on or writing out a reply
-            } else if within(WIPE_BTN) {
+                // Keep mode and page stable while a reply is in flight or writing out
+            } else if within(MODE_BTN) {
+                drawer_open = false;
+                pending.clear();
+                book.user_fade_ink.clear();
+                armed = None;
+                book.fade_mode = !book.fade_mode;
+                render(&mut client, &book, &hand, false, drawer_scroll, false, &small, &big);
+                book.save();
+                dirty = Dirty::new();
+            } else if book.fade_mode {
+                if within(F_CLEAR_BTN) {
+                    drawer_open = false;
+                    pending.clear();
+                    let mut all_slate = book.fade_slate.clone();
+                    all_slate.extend(book.user_fade_ink.drain(..));
+                    if !all_slate.is_empty() || !book.fade_caption.is_empty() {
+                        dissolve(&mut client, &all_slate, book.fade_scroll, false, 5);
+                        book.fade_slate.clear();
+                        book.fade_scroll = 0;
+                        book.fade_caption.clear();
+                        render(&mut client, &book, &hand, false, drawer_scroll, false, &small, &big);
+                        book.save();
+                        dirty = Dirty::new();
+                    }
+                }
+            } else if within(S_WIPE_BTN) {
                 if armed.take().is_some() {
                     drawer_open = false;
                     fade_wipe(&mut client);
@@ -1266,7 +1514,7 @@ fn main() -> io::Result<()> {
                     armed = Some(Instant::now());
                     refresh_bar(&mut client, &book, drawer_open, true, &small, &big);
                 }
-            } else if within(PAGE_BTN) {
+            } else if within(S_PAGE_BTN) {
                 drawer_open = false;
                 armed = None;
                 let max_s = book.pages[book.cur].max_scroll();
@@ -1275,21 +1523,14 @@ fn main() -> io::Result<()> {
                     render(&mut client, &book, &hand, false, drawer_scroll, false, &small, &big);
                     book.save();
                 }
-            } else if within(NEW_BTN) {
-                drawer_open = false;
-                pending.clear();
-                armed = None;
-                if !book.pages.last().map(|p| p.strokes.is_empty()).unwrap_or(false) {
-                    book.pages.push(Page::default());
-                }
-                book.cur = book.pages.len() - 1;
-                render(&mut client, &book, &hand, false, drawer_scroll, false, &small, &big);
-                book.save();
-            } else if within(PREV_BTN) || within(NEXT_BTN) {
+            } else if within(S_PREV_BTN) || within(S_NEXT_BTN) {
                 let before = book.cur;
-                if within(PREV_BTN) && book.cur > 0 {
+                if within(S_PREV_BTN) && book.cur > 0 {
                     book.cur -= 1;
-                } else if within(NEXT_BTN) && book.cur + 1 < book.pages.len() {
+                } else if within(S_NEXT_BTN) && book.cur + 1 < book.pages.len() {
+                    book.cur += 1;
+                } else if within(S_NEXT_BTN) && !book.pages[book.cur].strokes.is_empty() {
+                    book.pages.push(Page::default());
                     book.cur += 1;
                 }
                 if book.cur != before {
@@ -1311,7 +1552,7 @@ fn main() -> io::Result<()> {
             match m {
                 Net::Up => {
                     if said_down {
-                        status(&mut client, &small, "");
+                        status(&mut client, &small, !book.fade_mode, book.scroll(), "");
                         said_down = false;
                     }
                     if let Some(line) = &outbox {
@@ -1320,7 +1561,7 @@ fn main() -> io::Result<()> {
                 }
                 Net::Down => {
                     if (outbox.is_some() || !pending.is_empty()) && !said_down {
-                        status(&mut client, &small, "The diary can't reach the Mac. Still trying...");
+                        status(&mut client, &small, !book.fade_mode, book.scroll(), "The diary can't reach the Mac. Still trying...");
                         said_down = true;
                     }
                 }
@@ -1328,7 +1569,7 @@ fn main() -> io::Result<()> {
                     outbox = None;
                     if let Some((_, y)) = waiting.take() {
                         let scroll = book.scroll();
-                        erase_dots(&mut client, y - scroll, scroll);
+                        erase_dots(&mut client, y - scroll, scroll, !book.fade_mode);
                     }
                     if drawer_open {
                         drawer_open = false;
@@ -1342,9 +1583,9 @@ fn main() -> io::Result<()> {
                     let bottom = v["bottom"].as_i64().unwrap_or(0) as i32;
                     let reply_top = v["reply_top"].as_i64().unwrap_or((msg_top + 60) as i64) as i32;
 
-                    if let Some(ex) = v.get("exchange") {
+                    let ex_meta = v.get("exchange").map(|ex| {
                         let next_seq = ex["seq"].as_i64().unwrap_or((book.total_exchanges() + 1) as i64) as i32;
-                        book.page().exchanges.push(Exchange {
+                        Exchange {
                             id: ex["id"].as_str().unwrap_or("").to_string(),
                             seq: next_seq,
                             ts: ex["ts"].as_str().unwrap_or("").to_string(),
@@ -1354,16 +1595,25 @@ fn main() -> io::Result<()> {
                             top_y: msg_top,
                             reply_y: reply_top,
                             bottom_y: bottom,
-                        });
-                    }
+                        }
+                    });
 
-                    let scroll = book.scroll();
-                    if bottom - scroll > FLOOR_Y - 60 {
-                        let to = (msg_top - 56).max(scroll);
-                        if to != scroll {
-                            book.page().scroll = to;
+                    if reply_for_fade {
+                        book.fade_slate.clear();
+                        book.fade_scroll = 0;
+                        book.fade_caption.clear();
+                        pending_fade_meta = ex_meta;
+                    } else if let Some(ex) = ex_meta {
+                        book.page().exchanges.push(ex);
+                        let scroll = book.scroll();
+                        if bottom - scroll > FLOOR_Y - 60 {
+                            let to = (msg_top - 56).max(scroll);
+                            if to != scroll {
+                                book.page().scroll = to;
+                            }
                         }
                     }
+
                     render(&mut client, &book, &hand, false, drawer_scroll, armed.is_some(), &small, &big);
                     book.save();
                     tick = Instant::now();
@@ -1376,27 +1626,59 @@ fn main() -> io::Result<()> {
             let ys = || pending.iter().flat_map(|s| s.chunks(2).map(|p| p[1]));
             let bottom = ys().max().unwrap_or(0);
             msg_top = ys().min().unwrap_or(0);
+            reply_for_fade = book.fade_mode;
 
-            let total_strokes = book.strokes().len();
-            let prior_count = total_strokes.saturating_sub(pending.len());
-            let prior_strokes: Vec<serde_json::Value> = book.strokes()[..prior_count].iter().map(|s| s.to_json()).collect();
+            let line = if book.fade_mode {
+                // Dissolve the user's question AND any prior AI answer on screen, making way for the new answer!
+                let mut to_dissolve = book.fade_slate.clone();
+                to_dissolve.extend(book.user_fade_ink.drain(..));
+                dissolve(&mut client, &to_dissolve, book.fade_scroll, false, 6);
+                book.fade_slate.clear();
+                book.fade_scroll = 0;
+                book.fade_caption.clear();
+                render(&mut client, &book, &hand, false, drawer_scroll, false, &small, &big);
+                dirty = Dirty::new();
 
-            let msg = serde_json::json!({
-                "strokes": pending,
-                "endless": true,
-                "page": book.cur,
-                "pages_total": book.pages.len(),
-                "page_strokes": prior_strokes,
-            });
-            let line = msg.to_string();
+                serde_json::json!({
+                    "strokes": pending,
+                    "fade": true,
+                    "endless": false,
+                    "at": 80,
+                    "page": 0,
+                    "pages_total": book.pages.len(),
+                })
+                .to_string()
+            } else {
+                let total_strokes = book.pages[book.cur].strokes.len();
+                let prior_count = total_strokes.saturating_sub(pending.len());
+                let prior_strokes: Vec<serde_json::Value> = book.pages[book.cur].strokes[..prior_count]
+                    .iter()
+                    .map(|s| s.to_json())
+                    .collect();
+                serde_json::json!({
+                    "strokes": pending,
+                    "fade": false,
+                    "endless": true,
+                    "page": book.cur,
+                    "pages_total": book.pages.len(),
+                    "page_strokes": prior_strokes,
+                })
+                .to_string()
+            };
+
             pending.clear();
             if !send_line(&out, &line) && !said_down {
-                status(&mut client, &small, "The diary can't reach the Mac. Still trying...");
+                status(&mut client, &small, !book.fade_mode, book.scroll(), "The diary can't reach the Mac. Still trying...");
                 said_down = true;
             }
             outbox = Some(line);
-            let rule = RULE0 + ((bottom + 50 - RULE0).max(0) / RULE_GAP + 1) * RULE_GAP;
-            waiting = Some((Instant::now(), rule - 18));
+            let dots_y = if book.fade_mode {
+                138
+            } else {
+                let rule = RULE0 + ((bottom + 50 - RULE0).max(0) / RULE_GAP + 1) * RULE_GAP;
+                rule - 18
+            };
+            waiting = Some((Instant::now(), dots_y));
             dots = 0;
             book.save();
         }
@@ -1410,7 +1692,7 @@ fn main() -> io::Result<()> {
                     let k = (dots - 1) % 4;
                     let sy = y - book.scroll();
                     if k == 3 {
-                        erase_dots(&mut client, sy, book.scroll());
+                        erase_dots(&mut client, sy, book.scroll(), !book.fade_mode);
                     } else if sy - 12 >= 0 && sy + 12 < FLOOR_Y {
                         dot(client.framebuffer(), DOTS_X + 20 + k * 46, sy, 5, BLACK, &mut dirty);
                     }
@@ -1423,15 +1705,30 @@ fn main() -> io::Result<()> {
             was_writing = true;
             let dt = now.duration_since(tick).as_secs_f32().min(0.05);
             let scroll = book.scroll();
-            if hand.step(dt, client.framebuffer(), scroll, book.strokes_mut(), &mut dirty) {
-                book.page().scroll += PH / 2;
+            let stepped_off = if reply_for_fade {
+                hand.step(dt, client.framebuffer(), scroll, &mut book.fade_slate, &mut dirty)
+            } else {
+                hand.step(dt, client.framebuffer(), scroll, &mut book.page().strokes, &mut dirty)
+            };
+            if stepped_off {
+                let next_scroll = scroll + PH / 2;
+                book.set_scroll(next_scroll);
                 render(&mut client, &book, &hand, drawer_open, drawer_scroll, armed.is_some(), &small, &big);
                 dirty = Dirty::new();
             }
         } else if was_writing {
             was_writing = false;
-            draw_page_scrollbar(client.framebuffer(), &book.pages[book.cur]);
+            if reply_for_fade {
+                if let Some(meta) = pending_fade_meta.take() {
+                    book.fade_exchanges.push(FadeExchange {
+                        meta,
+                        answer_strokes: book.fade_slate.clone(),
+                    });
+                }
+            }
+            draw_scrollbar(client.framebuffer(), book.scroll(), book.max_scroll());
             let _ = client.update_partial(PW - 12, 0, 12, FLOOR_Y);
+            refresh_bar(&mut client, &book, drawer_open, armed.is_some(), &small, &big);
             book.save();
             if coloured {
                 let _ = client.request_full_refresh();
@@ -1458,53 +1755,63 @@ mod tests {
     }
 
     #[test]
-    fn drawer_navigation_jumps_to_page_and_scroll() {
+    fn drawer_merges_scroll_and_fade_exchanges_and_recalls_fade_slate() {
+        let fade_stroke = Stroke { color: BLACK, r: 2, nib: 4, pts: vec![(90, 110), (260, 115)] };
         let mut book = Book {
-            pages: vec![
-                Page {
-                    scroll: 0,
-                    strokes: vec![Stroke { color: BLACK, r: 2, nib: 0, pts: vec![(120, 200), (300, 220)] }],
-                    exchanges: vec![Exchange {
-                        id: "1".into(),
-                        seq: 1,
-                        ts: "18:10".into(),
-                        title: "First ask".into(),
-                        q_text: "Hello".into(),
-                        a_text: "Hi there".into(),
-                        top_y: 200,
-                        reply_y: 280,
-                        bottom_y: 360,
-                    }],
-                },
-                Page {
-                    scroll: 0,
-                    strokes: vec![Stroke { color: BLACK, r: 2, nib: 0, pts: vec![(120, 1800), (300, 2400)] }],
-                    exchanges: vec![Exchange {
-                        id: "2".into(),
-                        seq: 2,
-                        ts: "18:20".into(),
-                        title: "Second ask".into(),
-                        q_text: "Status?".into(),
-                        a_text: "All green".into(),
-                        top_y: 1800,
-                        reply_y: 1900,
-                        bottom_y: 2400,
-                    }],
-                },
-            ],
+            pages: vec![Page {
+                scroll: 0,
+                strokes: vec![Stroke { color: BLACK, r: 2, nib: 0, pts: vec![(120, 1800), (300, 2400)] }],
+                exchanges: vec![Exchange {
+                    id: "1".into(),
+                    seq: 1,
+                    ts: "18:10".into(),
+                    title: "Scroll ask".into(),
+                    q_text: "Hello".into(),
+                    a_text: "Hi on scroll".into(),
+                    top_y: 1800,
+                    reply_y: 1900,
+                    bottom_y: 2400,
+                }],
+            }],
             cur: 0,
+            fade_mode: false,
+            fade_exchanges: vec![FadeExchange {
+                meta: Exchange {
+                    id: "2".into(),
+                    seq: 2,
+                    ts: "19:05".into(),
+                    title: "Fade ask".into(),
+                    q_text: "Write over test?".into(),
+                    a_text: "Faded and answered".into(),
+                    top_y: 420,
+                    reply_y: 92,
+                    bottom_y: 240,
+                },
+                answer_strokes: vec![fade_stroke],
+            }],
+            fade_slate: Vec::new(),
+            fade_scroll: 0,
+            fade_caption: String::new(),
+            user_fade_ink: Vec::new(),
         };
 
         let nav = book.nav_items();
         assert_eq!(nav.len(), 2);
-        assert_eq!(nav[0].seq, 2); // newest first
+        assert_eq!(nav[0].seq, 2);
+        assert_eq!(nav[0].badge_loc, "Fade");
         assert_eq!(nav[1].seq, 1);
+        assert_eq!(nav[1].badge_loc, "P1");
 
-        // Tap first card (newest = page 1, top_y 1800)
-        let closed = handle_drawer_tap(200, DRAWER_HDR_H + 40, &mut book, 0);
-        assert!(closed);
-        assert_eq!(book.cur, 1);
+        // Tap card 0 (Fade entry): switches into Fade mode and recalls answer_strokes onto fade_slate
+        assert!(handle_drawer_tap(200, DRAWER_HDR_H + 40, &mut book, 0));
+        assert!(book.fade_mode);
+        assert_eq!(book.fade_slate.len(), 1);
+        assert!(book.fade_caption.contains("#2 Q: Write over test?"));
+
+        // Tap card 1 (Scroll page entry): switches back to Scroll mode at top_y - 56
+        assert!(handle_drawer_tap(200, DRAWER_HDR_H + CARD_H + 40, &mut book, 0));
+        assert!(!book.fade_mode);
+        assert_eq!(book.cur, 0);
         assert_eq!(book.scroll(), 1800 - 56);
     }
 }
-

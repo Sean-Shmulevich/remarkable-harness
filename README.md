@@ -91,15 +91,17 @@ The Mac app is signed with the keychain certificate "rmscreen local signing", so
 
 ## Diary details
 
-Open **Diary** in AppLoad (ported here to the 7.3" reMarkable Paper Pro Move, `954 × 1696` RGB565). It opens directly onto persistent ruled notebook paper — ink never disappears on its own:
+Open **Diary** in AppLoad (ported here to the 7.3" reMarkable Paper Pro Move, `954 × 1696` RGB565). Tap **`MODE`** in the bottom bar anytime to switch between two ways of working:
 
-1. Write anywhere on the ruled page with the pen and pause for ~2.8 seconds.
-2. Three dots animate on the next rule while your note goes to the Mac orchestrator.
-3. The answer writes itself underneath in slanted broad-nib calligraphy (plus optional colour SVG sketches), followed by a subtle separator mark, and stays permanently in `/home/root/.local/share/diary/pages.json`.
+1. **`Scroll` mode (persistent ruled notebook):**
+   - Write anywhere on the ruled page and pause (~2.8s); the orchestrator's slanted broad-nib calligraphy (and optional colour SVG sketch) writes itself underneath and stays on the page in `/home/root/.local/share/diary/pages.json`.
+   - Drag with one finger to scroll long pages (with a right-edge scrollbar thumb and left-margin `#N` / `HH:MM` stamps). Use `<` / `1/N` / `>` (or `+` on the last page) to turn or add pages, and double-tap **`Wipe`** (`Sure?`) to clear the active page.
+2. **`Fade` mode (disappear & write-over slate, with the `Q&A` sidebar):**
+   - Write your question on the clean unruled slate and pause (~2.8s): your handwriting dissolves into the paper, and the orchestrator's calligraphy answer writes itself near the top and stays up for as long as you want.
+   - To ask your next question, either tap **`Clear`** once to dissolve the answer into a blank slate, **or simply start writing underneath the AI's answer** — while you write, the previous answer stays visible above your pen for reference, and once you pause, both dissolve and the new answer writes over from the top.
 
-**Navigating past exchanges on the tablet:**
-- **Side Dashboard (`Q&A (N)`):** Tap `Q&A` in the bottom-left bar to open a 580px slide-over History drawer listing every previous Question & Answer pair across all pages (newest first, finger-scrollable). Tap any Q&A card with pen or finger to jump straight to that page and scroll offset.
-- **Scrolling & pages:** Drag up or down with one finger on long pages (with a right-edge scroll position thumb and left-margin `#N / HH:MM` turn stamps). Use `<` / `>` to step through pages, tap `1/N` to toggle between the top and latest ink on the current page, `+Page` to start a clean page, and `Wipe` (`Sure?`) to clear only the active tablet page while preserving the Mac backlog.
+**Shared `Q&A (N)` Side Dashboard:**
+- Available in **both** `Scroll` and `Fade` modes: tap **`Q&A (N)`** in the bottom-left bar to open a 580px slide-over History drawer listing every previous Question & Answer pair across both modes (newest first, finger-scrollable). Tap any `Scroll` entry (`P1`, `P2`, ...) to jump straight to that page and scroll offset, or tap any `Fade` entry to recall its quill answer right onto the Fade slate.
 
 - **How it works:**
   - **Orchestrator backend (`diary/mac/orchestrator.py`):** Instead of `claude -p`, `diaryd.py` runs a persistent `codex exec` / `codex exec resume` orchestrator session wired through a loopback-only MCP gateway (`LoopbackMcpGateway`) to the live `voice-connector` (`127.0.0.1:7820`) and `personal-system` (`127.0.0.1:8660/mcp`) servers, loading house rules from `~/.config/voice-connector/orchestrator.md`. When `ps-ocr-v2` / `ps-ocr` is installed on macOS, on-device Apple Vision OCR supplies an instant text hint alongside the multimodal handwriting PNG.

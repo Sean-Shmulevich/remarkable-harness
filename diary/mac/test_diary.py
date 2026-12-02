@@ -95,6 +95,51 @@ class DiaryUpgradeTests(unittest.TestCase):
             loaded = store.load_entries()
             self.assertEqual(len(loaded), 1)
             self.assertEqual(loaded[0]["title"], "Tomorrow schedule")
+            self.assertEqual(loaded[0]["mode"], "scroll")
+
+    def test_fade_mode_write_under_answer_stacks_cleanly_in_backlog(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = backlog.BacklogStore(root=td)
+            # Simulate writing a follow-up question at y=620 underneath a previous AI answer
+            q_strokes, _ = ink.write_text("And what about Friday?", 90, 620, 740, scale=2.2, face="cursive")
+            q_png = ink.strokes_png(q_strokes, scale=1.0)
+            reply, clean_text, _ = diaryd.compose(
+                "Friday is wide open until 3pm.",
+                "",
+                80,
+                None,
+                endless=False,
+                fade_mode=True,
+            )
+            # On the tablet, fade-mode reply starts near the top (y ~ 92)
+            first_reply_y = reply["strokes"][0]["p"][1]
+            self.assertLess(first_reply_y, 220)
+            # And uses broad-nib calligraphy
+            self.assertEqual(reply["strokes"][0]["n"], diaryd.NIB)
+
+            row = store.record(
+                page_index=0,
+                page_total=1,
+                title="Friday schedule",
+                question_text="And what about Friday?",
+                ocr_text="And what about Friday?",
+                answer_text=clean_text,
+                svg="",
+                question_png=q_png,
+                prior_page_strokes=[],
+                question_strokes=q_strokes,
+                reply_strokes=reply["strokes"],
+                msg_top_y=620,
+                reply_bottom_y=reply["bottom"],
+                mode="fade",
+                model="gpt-6.2-sol",
+                session_id="sess-456",
+                latency_s=2.1,
+            )
+            self.assertEqual(row["mode"], "fade")
+            with open(os.path.join(td, row["page_screenshot_png"]), "rb") as f:
+                vw, vh, _, _ = png_dimensions(f.read())
+            self.assertEqual((vw, vh), (954, 1696))
 
     def test_loopback_mcp_gateway_attaches_auth_headers_and_hides_wrong_tokens(self):
         received = {}

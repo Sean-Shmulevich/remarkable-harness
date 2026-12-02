@@ -53,7 +53,7 @@ def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
-def compose(answer_text, svg_text, message_bottom, rng, endless=True):
+def compose(answer_text, svg_text, message_bottom, rng, endless=True, fade_mode=False):
     """Turn orchestrator text + optional SVG into tablet calligraphy strokes."""
     svg = (svg_text or "").strip() or None
     if not svg:
@@ -70,13 +70,20 @@ def compose(answer_text, svg_text, message_bottom, rng, endless=True):
         except Exception as e:
             log("svg failed:", e)
 
-    left = RULED_LEFT if endless else LEFT
+    left = LEFT if fade_mode else (RULED_LEFT if endless else LEFT)
     width = PAGE_W - left - RIGHT
 
     def layout(top, scale):
         strokes, y = [], top
         reply_top = top
-        if text and endless:
+        if text and fade_mode:
+            lines, y = ink.write_text(
+                text, left, top, width,
+                scale=scale, line_gap=31.0,
+                rng=rng, wobble=0.55, face=FACE, slant=SLANT,
+            )
+            strokes += [{"c": [0, 0, 0], "w": INK_W, "n": NIB, "p": s} for s in lines]
+        elif text and endless:
             # Put the first baseline on the next rule under the message, one line per rule.
             base = RULE0 + (max(0, top + 20 * scale - RULE0) // RULE_GAP + 1) * RULE_GAP
             reply_top = int(base - 31 * scale)
@@ -101,23 +108,23 @@ def compose(answer_text, svg_text, message_bottom, rng, endless=True):
             y = oy + art_size[1] * k + 20
         return strokes, y, reply_top
 
-    start = message_bottom + (14 if endless else 70)
+    start = 92 if fade_mode else (message_bottom + (14 if endless else 70))
     strokes, bottom, reply_top = layout(start, SCALE)
     clear = False
-    if bottom > PAGE_H - BOTTOM and not endless:
+    if bottom > PAGE_H - BOTTOM and not endless and not fade_mode:
         clear = True
         strokes, bottom, reply_top = layout(TOP, SCALE)
 
-    # Subtle separator tick in the margin rule after each persistent exchange so Q&A pairs read clearly
-    if endless and (text or art):
-        sep_y = int(RULE0 + ((bottom + 18 - RULE0) // RULE_GAP + 1) * RULE_GAP) - (RULE_GAP // 2)
+    # Subtle separator tick under the reply (marks end of exchange / "write below here" cue in Fade mode)
+    if (endless or fade_mode) and (text or art):
+        sep_y = int(bottom + 28) if fade_mode else (int(RULE0 + ((bottom + 18 - RULE0) // RULE_GAP + 1) * RULE_GAP) - (RULE_GAP // 2))
         strokes.append({
             "c": [150, 155, 170],
             "w": 2,
             "n": 0,
-            "p": [(RULED_LEFT, sep_y), (RULED_LEFT + 90, sep_y)],
+            "p": [(left, sep_y), (left + 110, sep_y)],
         })
-        bottom = max(bottom, sep_y + 10)
+        bottom = max(bottom, sep_y + 12)
 
     out = []
     for s in strokes:
@@ -125,7 +132,7 @@ def compose(answer_text, svg_text, message_bottom, rng, endless=True):
         for x, y in s["p"]:
             flat += [
                 int(round(max(0, min(PAGE_W - 1, x)))),
-                int(round(max(0, y if endless else min(PAGE_H - 1, y)))),
+                int(round(max(0, y if (endless or fade_mode) else min(PAGE_H - 1, y)))),
             ]
         out.append({"c": s["c"], "w": s["w"], "n": s.get("n", 0), "p": flat})
     hold = 4 + 0.3 * len(text.split()) + (5 if art else 0)
@@ -164,7 +171,8 @@ class Handler(socketserver.StreamRequestHandler):
                 pages_total = max(page_idx + 1, int(msg.get("pages_total", page_idx + 1)))
                 msg_top = min(y for s in strokes for _, y in s)
                 bottom = msg.get("at") or max(y for s in strokes for _, y in s)
-                endless = bool(msg.get("endless", True))
+                fade_mode = bool(msg.get("fade", False))
+                endless = bool(msg.get("endless", not fade_mode))
 
                 # Crisp 1:1 PNG for Apple Vision OCR, multimodal orchestrator, and backlog archive
                 png = ink.strokes_png(strokes, scale=1.0, pad=28)
@@ -192,12 +200,13 @@ class Handler(socketserver.StreamRequestHandler):
                     bottom,
                     rng,
                     endless=endless,
+                    fade_mode=fade_mode,
                 )
                 latency = time.time() - t
 
                 # Prior strokes on this page (sent by tablet v2, or tracked per-session for v1 clients)
-                prior_strokes = msg.get("page_strokes")
-                if not isinstance(prior_strokes, list):
+                prior_strokes = [] if fade_mode else msg.get("page_strokes")
+                if not fade_mode and not isinstance(prior_strokes, list):
                     prior_strokes = fallback_page_strokes.get(page_idx, [])
 
                 q_text = ans.get("question_text") or ans.get("ocr_text") or ""
@@ -219,25 +228,28 @@ class Handler(socketserver.StreamRequestHandler):
                     reply_bottom_y=reply["bottom"],
                     page_w=PAGE_W,
                     page_h=PAGE_H,
-                    bar_h=BAR_H if endless else 0,
+                    bar_h=BAR_H,
+                    mode="fade" if fade_mode else "scroll",
                     model=ans.get("model", ""),
                     session_id=ans.get("session_id", ""),
                     latency_s=latency,
                 )
 
                 # Update fallback stroke tracker in case a v1 client doesn't send page_strokes
-                updated_prior = list(prior_strokes)
-                for qs in strokes:
-                    flat = []
-                    for x, y in qs:
-                        flat.extend([int(round(x)), int(round(y))])
-                    updated_prior.append({"c": 0, "r": 2, "n": 0, "p": flat})
-                updated_prior.extend(reply["strokes"])
-                fallback_page_strokes[page_idx] = updated_prior
+                if not fade_mode:
+                    updated_prior = list(prior_strokes)
+                    for qs in strokes:
+                        flat = []
+                        for x, y in qs:
+                            flat.extend([int(round(x)), int(round(y))])
+                        updated_prior.append({"c": 0, "r": 2, "n": 0, "p": flat})
+                    updated_prior.extend(reply["strokes"])
+                    fallback_page_strokes[page_idx] = updated_prior
 
                 reply["exchange"] = {
                     "id": rec["id"],
                     "seq": rec["seq"],
+                    "mode": rec["mode"],
                     "ts": rec["time_short"],
                     "title": ink.to_ascii(rec["title"])[:48],
                     "q_text": ink.to_ascii(rec["question_text"])[:160],
