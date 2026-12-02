@@ -116,6 +116,7 @@ Open **Diary** in AppLoad (ported here to the 7.3" reMarkable Paper Pro Move, `9
   - The Mac's Tailscale address is read from `/home/root/.config/diary/host`. Create that file once.
   - On the Mac, the tablet's Tailscale address goes in `~/.config/rmdiary/tablet` (or pass it to `start.sh`).
 - **Try it without the tablet:** `diary/mac/test_client.py "What sessions are running?" page.png` saves a full-resolution `954 × 1696` picture of the page with the reply. Automated tests: `python3 diary/mac/test_diary.py -v`.
+- **Roadmap (Project Ports & Real Images):** See [`diary/PLAN.md`](diary/PLAN.md) for the design of per-project colour Ports in the sidebar (with waiting badges flowing back into one unified orchestrator history) and the options for rendering real diagrams, screenshots, and redlined images on the page.
 - **Why the bar is at the bottom:** AppLoad shows its own title bar with a close button over the top of the screen when the top is touched.
 - **Fonts:** `diary/mac/fonts/*.jhf` are the Hershey fonts (free to use; credit: A. V. Hershey, U.S. National Bureau of Standards).
 
